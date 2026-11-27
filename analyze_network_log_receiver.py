@@ -114,15 +114,32 @@ def fetch_kubeconfig(pc_ip: str, ssh_user: str, ssh_pass: str,
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=10",
         f"{ssh_user}@{pc_ip}",
         "--",
         "/usr/local/nutanix/cluster/bin/mspctl", "cls", "kubeconfig", cluster,
     ]
-    result = _run(cmd, capture=True, timeout=30)
-    # Strip the "Prism Central VM" banner line that sshd injects
-    lines = [l for l in result.stdout.splitlines() if not l.strip().startswith("Prism Central")]
-    kubeconfig.write_text("\n".join(lines) + "\n")
-    log.info("Kubeconfig saved → %s (%d bytes)", kubeconfig, kubeconfig.stat().st_size)
+    
+    # Retry up to 2 times with increasing timeout
+    for attempt in range(1, 3):
+        timeout = 30 * attempt  # 30s, 60s
+        try:
+            log.info("Fetching kubeconfig (attempt %d/%d, timeout=%ds)...", attempt, 2, timeout)
+            result = _run(cmd, capture=True, timeout=timeout)
+            # Strip the "Prism Central VM" banner line that sshd injects
+            lines = [l for l in result.stdout.splitlines() if not l.strip().startswith("Prism Central")]
+            kubeconfig.write_text("\n".join(lines) + "\n")
+            log.info("Kubeconfig saved → %s (%d bytes)", kubeconfig, kubeconfig.stat().st_size)
+            return
+        except subprocess.TimeoutExpired:
+            if attempt == 2:
+                log.error("Kubeconfig fetch timed out after %ds (2 attempts). PC may be slow/overloaded.", timeout)
+                raise RuntimeError(
+                    f"Failed to fetch kubeconfig from PC {pc_ip} after 2 attempts. "
+                    f"The mspctl command timed out - PC may be slow or overloaded. "
+                    f"Try again later or manually copy the kubeconfig."
+                )
+            log.warning("Timeout after %ds, retrying with longer timeout...", timeout)
 
 
 def discover_log_path(kubeconfig: Path, namespace: str, pod: str,
@@ -1367,6 +1384,12 @@ def parse_data_processor_log(
     worker_count: int | None = None
     errors: list[str] = []
     warnings: list[str] = []
+    errors_in_window = 0
+    warnings_in_window = 0
+    error_entries: list[dict] = []  # Full error entries with ts, msg, error field
+    warning_entries: list[dict] = []
+    seen_errors: dict[str, int] = {}  # Track unique errors: key -> count
+    seen_warnings: dict[str, int] = {}
     msg_terminated = 0
     watch_events = 0
     pipeline_started = False
@@ -1413,12 +1436,61 @@ def parse_data_processor_log(
                 last_ts = ts
 
             msg = str(d.get("msg", ""))
-            lvl = str(d.get("level", "")).lower()
-
+            lvl_raw = str(d.get("level", ""))
+            # Strip ANSI color codes from level field
+            lvl = ANSI.sub("", lvl_raw).lower().strip()
+            
+            # Extract error details for deduplication
+            error_field = str(d.get("error", ""))
+            
             if lvl in ("error", "err"):
-                errors.append(msg[:100])
+                # Create unique key from msg + first 200 chars of error field
+                error_key = msg + "|" + error_field[:200]
+                
+                if error_key not in seen_errors:
+                    # First occurrence - store full error
+                    seen_errors[error_key] = 1
+                    full_msg = msg
+                    if error_field:
+                        # Include error code and agentID if present
+                        import re as _re2
+                        code_match = _re2.search(r'Code:\s*(\w+)', error_field)
+                        agent_match = _re2.search(r'agentID\s+([a-f0-9\-]{36})', error_field)
+                        summary = []
+                        if code_match:
+                            summary.append(f"Code: {code_match.group(1)}")
+                        if agent_match:
+                            summary.append(f"agentID: {agent_match.group(1)}")
+                        if summary:
+                            full_msg += f" ({', '.join(summary)})"
+                    errors.append(full_msg)
+                    error_entries.append({"ts": ts, "msg": msg, "error": error_field[:500], "full": True})
+                else:
+                    # Subsequent occurrence - store abbreviated
+                    seen_errors[error_key] += 1
+                    count = seen_errors[error_key]
+                    errors.append(f"{msg} (×{count})")
+                    error_entries.append({"ts": ts, "msg": msg, "error": error_field[:100], "full": False, "count": count})
+                
+                if _in_window(ts):
+                    errors_in_window += 1
+                    
             elif lvl in ("warn", "warning"):
-                warnings.append(msg[:100])
+                # Same deduplication logic for warnings
+                warn_key = msg + "|" + error_field[:200]
+                
+                if warn_key not in seen_warnings:
+                    seen_warnings[warn_key] = 1
+                    warnings.append(msg)
+                    warning_entries.append({"ts": ts, "msg": msg, "full": True})
+                else:
+                    seen_warnings[warn_key] += 1
+                    count = seen_warnings[warn_key]
+                    warnings.append(f"{msg} (×{count})")
+                    warning_entries.append({"ts": ts, "msg": msg, "full": False, "count": count})
+                
+                if _in_window(ts):
+                    warnings_in_window += 1
 
             # Per-message event counters — only counted within the run window
             # so that stale events from earlier runs don't pollute the report.
@@ -1535,21 +1607,25 @@ def parse_data_processor_log(
         if had_subscription:
             subscribed_replicas += 1
 
-    # Create structured error entries for detailed reporting
-    error_entries = []
-    for i, err in enumerate(errors[:100], 1):  # limit to 100 most recent
-        error_entries.append({
-            "line": i,
-            "level": "ERROR",
-            "timestamp": last_ts or "",
+    # error_entries already created during parsing with full deduplication info
+    # Just ensure we have it even if no errors
+    if not error_entries:
+        error_entries = []
+        for i, err in enumerate(errors[:100], 1):  # fallback for any edge cases
+            error_entries.append({
+                "line": i,
+                "level": "ERROR",
+                "timestamp": last_ts or "",
             "msg": err,
             "category": _categorize_ndp_error(err),
         })
     
-    warning_entries = []
-    for i, warn in enumerate(warnings[:100], 1):
-        warning_entries.append({
-            "line": i,
+    # warning_entries already created during parsing with full deduplication info
+    if not warning_entries:
+        warning_entries = []
+        for i, warn in enumerate(warnings[:100], 1):
+            warning_entries.append({
+                "line": i,
             "level": "WARN",
             "timestamp": last_ts or "",
             "msg": warn,
@@ -1621,10 +1697,14 @@ def parse_data_processor_log(
         "no_responders_errors": no_responders_errors,
         "subscribed_replicas": subscribed_replicas,
         "total_replicas": total_replicas,
-        "errors": errors,
-        "warnings": warnings,
-        "error_entries": error_entries,
-        "warning_entries": warning_entries,
+        "errors": errors[:20],  # Only first 20 unique errors for summary
+        "warnings": warnings[:20],
+        "errors_in_window": errors_in_window,
+        "warnings_in_window": warnings_in_window,
+        "total_errors": len(errors),
+        "total_warnings": len(warnings),
+        "error_entries": error_entries[:100],  # Full entries for UI
+        "warning_entries": warning_entries[:100],
         "issues": issues,
     }
 
@@ -1712,6 +1792,11 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
     metrics_completed = 0
     per_flow_byte_missing = 0
     ch_not_alive_count = 0
+    
+    # Ingestion failure tracking
+    ingestion_failures = 0
+    ingestion_failure_flows = 0
+    retriable_errors = 0
 
     # CH connection gauge time series (downsampled to at most 200 points)
     ch_open_series: list[dict] = []     # {ts, value}
@@ -1811,6 +1896,16 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
                     errors_in_window += 1
                 if "clickhouse" in msg.lower() or "insert" in msg.lower():
                     ch_errors += 1
+                
+                # Track ingestion failures with flow counts
+                if "ingestion failed for some data points" in msg.lower():
+                    ingestion_failures += 1
+                    # Count flows in the payload (resource_metrics occurrences)
+                    flows_in_batch = raw.count('resource_metrics:{')
+                    ingestion_failure_flows += flows_in_batch
+                    # Check if retriable
+                    if "retriable error" in raw.lower():
+                        retriable_errors += 1
             elif lvl in ("warn", "warning"):
                 warnings.append(msg[:120])
                 if _in_window(ts):
@@ -1907,6 +2002,9 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
         "metrics_completed": metrics_completed,
         "per_flow_byte_missing": per_flow_byte_missing,
         "ch_not_alive_count": ch_not_alive_count,
+        "ingestion_failures": ingestion_failures,
+        "ingestion_failure_flows": ingestion_failure_flows,
+        "retriable_errors": retriable_errors,
         "errors": display_errors[:20],  # Only errors in window
         "warnings": display_warnings[:20],
         "errors_in_window": errors_in_window if run_window else len(errors),
@@ -2053,6 +2151,7 @@ def _build_error_drops(
     nats_result: dict | None,
     dp_result: dict | None, dp_msg_term: int, dp_all_drop: bool, dp_err_codes: dict,
     ch_inserts: int, ch_errors: int,
+    ingestion_failures: int = 0, ingestion_failure_flows: int = 0,
 ) -> dict:
     """Build per-stage error and drop rate summary."""
     recv_drops = recv_batches - recv_pub
@@ -2101,7 +2200,11 @@ def _build_error_drops(
             "drops": 0,
             "total": ch_inserts,
             "drop_rate_pct": 0.0,
-            "note": "0 inserts — upstream drops prevent data reaching DIIS" if ch_inserts == 0 else None,
+            "note": (
+                "0 inserts — upstream drops prevent data reaching DIIS" if ch_inserts == 0
+                else f"{ingestion_failures} batch failures ({ingestion_failure_flows:,} flows, retriable)" if ingestion_failures > 0
+                else None
+            ),
             "dlq": 0,
         },
     ]
@@ -2261,6 +2364,24 @@ def build_pipeline_report(
             "title": "ClickHouse connection pool is empty",
             "detail": "dbal_ch_open_connections_count stayed at 0 throughout the log period. DIIS may not be connecting to ClickHouse.",
         })
+    
+    # Alert for ingestion failures
+    ingestion_failures = (diis_result or {}).get("ingestion_failures", 0)
+    ingestion_failure_flows = (diis_result or {}).get("ingestion_failure_flows", 0)
+    retriable_errors = (diis_result or {}).get("retriable_errors", 0)
+    
+    if ingestion_failures > 0:
+        alerts.append({
+            "level": "warn" if retriable_errors == ingestion_failures else "error",
+            "stage": "DIIS",
+            "title": f"{ingestion_failures} ingestion failure(s) affecting {ingestion_failure_flows:,} flows",
+            "detail": (
+                f"DIIS failed to insert {ingestion_failure_flows:,} flows across {ingestion_failures} batch(es). "
+                + (f"All errors are retriable (ClickHouse server error). DIIS should automatically retry these batches."
+                   if retriable_errors == ingestion_failures
+                   else f"{retriable_errors}/{ingestion_failures} are retriable. Some flows may be permanently lost.")
+            ),
+        })
 
     # ── Per-stage status ───────────────────────────────────────────────────
     stages = [
@@ -2333,9 +2454,12 @@ def build_pipeline_report(
             "name": "DIIS → ClickHouse",
             "label": "DIIS (ncm.nx_ipfix_network_logs_3d_raw)",
             "icon": "🗄",
-            "status": "ok" if ch_inserts > 0 else ("warn" if ch_errors == 0 else "error"),
-            "metric": f"{ch_inserts:,} CH inserts",
-            "note": "No data inserted (NDP drops all messages upstream)" if ch_inserts == 0 else None,
+            "status": "ok" if ch_inserts > 0 and ingestion_failures == 0 else ("warn" if ingestion_failures > 0 or ch_errors == 0 else "error"),
+            "metric": f"{ch_inserts:,} CH inserts" + (f" ({ingestion_failures} failed)" if ingestion_failures > 0 else ""),
+            "note": (
+                "No data inserted (NDP drops all messages upstream)" if ch_inserts == 0
+                else (f"{ingestion_failure_flows:,} flows failed ingestion (retriable CH errors)" if ingestion_failures > 0 else None)
+            ),
         },
     ]
 
@@ -2487,6 +2611,7 @@ def build_pipeline_report(
             recv_batches, recv_pub, recv_errors,
             nats_result, dp_result, dp_msg_term, dp_all_drop, dp_err_codes,
             ch_inserts, ch_errors,
+            ingestion_failures, ingestion_failure_flows,
         ),
     }
 # ─── Build the full report ────────────────────────────────────────────────────

@@ -2866,6 +2866,7 @@ def _enqueue_disk_run(
             "job_kind": "disk",
             "disk_op_mode": str(getattr(dcfg, "mode", "") or ""),
             "disk_progress": None,
+            "pe_cvm_ips_multiline": dcfg.pe_cvm_ips_multiline,
         }
     t = threading.Thread(
         target=_disk_job,
@@ -4039,10 +4040,25 @@ def job_status(run_id: str):
             if info:
                 return redirect(url_for("job_status", run_id=canonical), code=301)
         abort(404)
+    job_details = info.get("job_details")
+    if not isinstance(job_details, dict):
+        job_details = {}
+    summary = info.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    requested_pc_ip = str(
+        info.get("pc_host")
+        or job_details.get("pc_ip")
+        or summary.get("pc_ip")
+        or ""
+    ).strip()
+    if not requested_pc_ip:
+        requested_pc_ip = urlparse(str(info.get("base_url") or "")).hostname or ""
     return render_template(
         "job.html",
         run_id=run_id,
         info=info,
+        requested_pc_ip=requested_pc_ip,
         api_url=url_for("api_job", run_id=run_id),
         cancel_api_url=url_for("api_job_cancel", run_id=run_id),
     )
@@ -11598,7 +11614,7 @@ if __name__ == "__main__":
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     host = os.environ.get("BULK_SNAP_HOST", "0.0.0.0")
-    port = int(os.environ.get("BULK_SNAP_PORT", "8766"))
+    port = int(os.environ.get("BULK_SNAP_PORT", "8765"))
     # threaded=False serializes HTTP handlers so Werkzeug access lines don't interleave on the terminal.
     threaded = os.environ.get("BULK_SNAP_THREADED", "1").strip().lower() not in ("0", "false", "no")
     socketio.run(app, host=host, port=port, debug=False, allow_unsafe_werkzeug=True)

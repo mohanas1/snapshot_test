@@ -1099,6 +1099,13 @@
     {% if info.base_url %}
     <p class="meta">Prism Central: {{ info.base_url }}</p>
     {% endif %}
+    {% if requested_pc_ip %}
+    <p class="meta">Prism Central IP: <code>{{ requested_pc_ip }}</code></p>
+    {% endif %}
+    {% set requested_pe_ips = info.get('pe_cvm_ips_multiline') or (info.get('job_details') or {}).get('pe_cvm_ips_multiline') or (info.get('summary') or {}).get('pe_cvm_ips_multiline') %}
+    {% if requested_pe_ips %}
+    <p class="meta">Prism Element CVM IP(s): <code style="white-space: pre-wrap;">{{ requested_pe_ips }}</code></p>
+    {% endif %}
     <p id="job-started-at" class="meta"></p>
     <p id="job-ended-at" class="meta"></p>
   </div>

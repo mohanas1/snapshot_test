@@ -1418,73 +1418,116 @@ def main():
 
     if not args.inspect_only:
       log_and_print("[1/2] Injecting mock flows into conntrack...", log)
-      batch_total = len(waves)
-      _rate_start   = time.time()   # token-bucket epoch
-      _rate_emitted = 0             # flows emitted since epoch
-      for batch_index, wave in enumerate(waves, 1):
-        vms = []
+      
+      # ── Group flows by host node ──────────────────────────────────────
+      flows_by_host = {}
+      for wave in waves:
         for flow in wave:
+          try:
+            # Determine host based on source VM (where conntrack entry will exist)
+            flow_host = host_for(flow["orig_src"])
+            if flow_host not in flows_by_host:
+              flows_by_host[flow_host] = []
+            flows_by_host[flow_host].append(flow)
+          except Exception as exc:
+            log_and_print("ERROR determining host for flow {}->{}: {}".format(
+              flow["orig_src"], flow["orig_dst"], exc), log)
+      
+      host_count = len(flows_by_host)
+      log_and_print("Grouped {} total flows across {} node(s)".format(
+        sum(len(flows) for flows in flows_by_host.values()), host_count), log)
+      
+      for host_index, (host, host_flows) in enumerate(flows_by_host.items(), 1):
+        # Get unique VMs for this host
+        host_vms = []
+        for flow in host_flows:
           for ip in (flow["orig_src"], flow["orig_dst"]):
-            if ip not in vms:
-              vms.append(ip)
-        session_count = min(max(1, CVM_SSH_SLOTS), len(wave))
-        groups = [wave[index::session_count] for index in range(session_count)]
-        log_and_print("Batch %s/%s  mode=%s  thread_count=%s  starting %s flow%s  vms=%s  root_shells=%s" % (
-          batch_index, batch_total, mode, thread_count, len(wave),
-          "" if len(wave) == 1 else "s", len(vms), session_count), log)
-        if session_count <= 1:
-          results = inject_group(groups[0])
-        else:
-          with ThreadPoolExecutor(max_workers=session_count) as pool:
-            nested = list(pool.map(inject_group, groups))
-          results = [item for group in nested for item in group]
-        for flow, host, success, err in results:
-          # Store host info for potential flush later
-          flow["_host"] = host
-          flow["_injected"] = success
+            if ip not in host_vms:
+              host_vms.append(ip)
+        
+        log_and_print("\n[NODE {}/{}] Processing {} flow(s) for {} VM(s) on host {}".format(
+          host_index, host_count, len(host_flows), len(host_vms), host), log)
+        
+        # Rebuild waves for this host's flows only
+        host_waves = build_waves(mode, host_flows, thread_count)
+        batch_total = len(host_waves)
+        _rate_start   = time.time()   # token-bucket epoch for this host
+        _rate_emitted = 0
+        
+        for batch_index, wave in enumerate(host_waves, 1):
+          session_count = min(max(1, CVM_SSH_SLOTS), len(wave))
+          groups = [wave[index::session_count] for index in range(session_count)]
+          log_and_print("  Batch %s/%s  starting %s flow%s  root_shells=%s" % (
+            batch_index, batch_total, len(wave),
+            "" if len(wave) == 1 else "s", session_count), log)
           
-          if success and err.startswith("updated existing"):
-            status = "SUCCESS ({})".format(err)
-          elif success:
-            status = "SUCCESS"
+          if session_count <= 1:
+            results = inject_group(groups[0])
           else:
-            status = "FAILED ({})".format(err)
-          log_and_print(
-            " -> [{}] ssh root@{} conntrack {} {}:{} -> {}:{}".format(
-              status, host, flow["proto"].upper(),
-              flow["orig_src"], flow["sport"],
-              flow["orig_dst"], flow["dport"],
-            ),
-            log,
-          )
-        log_and_print("Batch %s/%s done" % (batch_index, batch_total), log)
-        # ── Rate limiting (token-bucket) ──────────────────────────────────
-        if args.rate > 0:
-          _rate_emitted += len(wave)
-          expected_elapsed = _rate_emitted / args.rate
-          actual_elapsed   = time.time() - _rate_start
-          deficit = expected_elapsed - actual_elapsed
-          if deficit > 0.01:
-            log_and_print("[RATE] %d flows at %.1f/sec target → sleeping %.2fs" % (
-              _rate_emitted, args.rate, deficit), log)
-            time.sleep(deficit)
+            with ThreadPoolExecutor(max_workers=session_count) as pool:
+              nested = list(pool.map(inject_group, groups))
+            results = [item for group in nested for item in group]
+          
+          for flow, flow_host, success, err in results:
+            # Store host info for potential flush later
+            flow["_host"] = flow_host
+            flow["_injected"] = success
+            
+            if success and err.startswith("updated existing"):
+              status = "SUCCESS ({})".format(err)
+            elif success:
+              status = "SUCCESS"
+            else:
+              status = "FAILED ({})".format(err)
+            log_and_print(
+              "   -> [{}] ssh root@{} conntrack {} {}:{} -> {}:{}".format(
+                status, flow_host, flow["proto"].upper(),
+                flow["orig_src"], flow["sport"],
+                flow["orig_dst"], flow["dport"],
+              ),
+              log,
+            )
+          log_and_print("  Batch %s/%s done" % (batch_index, batch_total), log)
+          
+          # ── Rate limiting (token-bucket) ──────────────────────────────────
+          if args.rate > 0:
+            _rate_emitted += len(wave)
+            expected_elapsed = _rate_emitted / args.rate
+            actual_elapsed   = time.time() - _rate_start
+            deficit = expected_elapsed - actual_elapsed
+            if deficit > 0.01:
+              log_and_print("  [RATE] %d flows at %.1f/sec target → sleeping %.2fs" % (
+                _rate_emitted, args.rate, deficit), log)
+              time.sleep(deficit)
+        
+        log_and_print("[NODE {}/{}] Completed {} flows on host {}".format(
+          host_index, host_count, len(host_flows), host), log)
         # ─────────────────────────────────────────────────────────────────
     else:
       log_and_print("[1/2] Skipping inject (--inspect_only)", log)
 
-    log_and_print("\n[2/2] Inspecting only injected flows from active table...", log)
-    hosts = []
+    log_and_print("\n[2/2] Inspecting injected flows from active conntrack table...", log)
+    
+    # ── Group target flows by host for inspection ──────────────────────────
+    flows_by_host_inspect = {}
     for flow in target_flows:
       try:
         host = host_for(flow["orig_src"])
+        if host not in flows_by_host_inspect:
+          flows_by_host_inspect[host] = []
+        flows_by_host_inspect[host].append(flow)
       except Exception as exc:
-        log_and_print("ERROR choosing hypervisor: {}".format(exc), log)
-        continue
-      if host not in hosts:
-        hosts.append(host)
-    for host in hosts:
-      log_and_print("ssh root@{} conntrack -L".format(host), log)
-      inspect_target_flows(target_flows, host, log)
+        log_and_print("ERROR determining host for flow inspection {}: {}".format(
+          flow["orig_src"], exc), log)
+    
+    host_inspect_count = len(flows_by_host_inspect)
+    log_and_print("Inspecting {} flow(s) across {} node(s)".format(
+      len(target_flows), host_inspect_count), log)
+    
+    for inspect_index, (host, host_target_flows) in enumerate(flows_by_host_inspect.items(), 1):
+      log_and_print("\n[NODE {}/{}] ssh root@{} conntrack -L (checking {} flows)".format(
+        inspect_index, host_inspect_count, host, len(host_target_flows)), log)
+      inspect_target_flows(host_target_flows, host, log)
     
     # ── Recurring injection mode ─────────────────────────────────────────────
     if args.loop_count > 1 and not args.inspect_only and not args.keep_alive:
@@ -1510,35 +1553,64 @@ def main():
           flow.pop("_injected", None)
           flow.pop("_host", None)
 
-        # Re-inject
+        # Re-inject (node-wise)
         loop_start = time.time()
         log_and_print("[LOOP {}/{}] Injecting {} flows...".format(
           loop_num, args.loop_count, len(target_flows)), log)
-        batch_total = len(waves)
-        for batch_index, wave in enumerate(waves, 1):
-          vms = []
-          for flow in wave:
-            for ip in (flow["orig_src"], flow["orig_dst"]):
-              if ip not in vms:
-                vms.append(ip)
-          session_count = min(max(1, CVM_SSH_SLOTS), len(wave))
-          groups = [wave[index::session_count] for index in range(session_count)]
-          log_and_print("Batch %s/%s  mode=%s  thread_count=%s  starting %s flows  vms=%s  root_shells=%s" % (
-            batch_index, batch_total, mode, thread_count, len(wave), len(vms), session_count), log)
-          if session_count <= 1:
-            results = inject_group(groups[0])
-          else:
-            with ThreadPoolExecutor(max_workers=session_count) as pool:
-              nested = list(pool.map(inject_group, groups))
-            results = [item for group in nested for item in group]
-          for flow, host, success, err in results:
-            flow["_host"] = host
-            flow["_injected"] = success
-          log_and_print("Batch %s/%s done" % (batch_index, batch_total), log)
+        
+        # Group flows by host for this loop iteration
+        loop_flows_by_host = {}
+        for flow in target_flows:
+          try:
+            flow_host = host_for(flow["orig_src"])
+            if flow_host not in loop_flows_by_host:
+              loop_flows_by_host[flow_host] = []
+            loop_flows_by_host[flow_host].append(flow)
+          except Exception as exc:
+            log_and_print("  ERROR determining host for flow: {}".format(exc), log)
+        
+        for host_idx, (host, host_flows) in enumerate(loop_flows_by_host.items(), 1):
+          log_and_print("  [NODE {}/{}] Injecting {} flows on host {}".format(
+            host_idx, len(loop_flows_by_host), len(host_flows), host), log)
+          
+          host_waves = build_waves(mode, host_flows, thread_count)
+          for batch_index, wave in enumerate(host_waves, 1):
+            vms = []
+            for flow in wave:
+              for ip in (flow["orig_src"], flow["orig_dst"]):
+                if ip not in vms:
+                  vms.append(ip)
+            session_count = min(max(1, CVM_SSH_SLOTS), len(wave))
+            groups = [wave[index::session_count] for index in range(session_count)]
+            log_and_print("    Batch %s/%s  starting %s flow%s  vms=%s  root_shells=%s" % (
+              batch_index, len(host_waves), len(wave),
+              "" if len(wave) == 1 else "s", len(vms), session_count), log)
+            if session_count <= 1:
+              results = inject_group(groups[0])
+            else:
+              with ThreadPoolExecutor(max_workers=session_count) as pool:
+                nested = list(pool.map(inject_group, groups))
+              results = [item for group in nested for item in group]
+            for flow, flow_host, success, err in results:
+              flow["_host"] = flow_host
+              flow["_injected"] = success
+            log_and_print("    Batch %s/%s done" % (batch_index, len(host_waves)), log)
 
-        # Inspect after each loop
-        for host in hosts:
-          inspect_target_flows(target_flows, host, log)
+        # Inspect after each loop (node-wise)
+        loop_inspect_by_host = {}
+        for flow in target_flows:
+          try:
+            flow_host = host_for(flow["orig_src"])
+            if flow_host not in loop_inspect_by_host:
+              loop_inspect_by_host[flow_host] = []
+            loop_inspect_by_host[flow_host].append(flow)
+          except Exception as exc:
+            pass
+        
+        for host_idx, (host, host_target_flows) in enumerate(loop_inspect_by_host.items(), 1):
+          log_and_print("  [NODE {}/{}] Inspecting {} flows on host {}".format(
+            host_idx, len(loop_inspect_by_host), len(host_target_flows), host), log)
+          inspect_target_flows(host_target_flows, host, log)
 
         log_and_print("[LOOP {}/{}] Done in {:.1f}s.".format(
           loop_num, args.loop_count, time.time() - loop_start), log)

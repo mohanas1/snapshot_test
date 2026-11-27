@@ -1413,13 +1413,15 @@ def main():
                     if _TEARDOWN_REQUESTED.is_set():
                         log_line("[RECURRING] Stop signal received during gap, ending")
                         break
-                    loop_start = time.time()
-                    log_line("[LOOP %d/%d] Starting injection cycle (%d flows)" % (
-                        loop_num, args.loop_count, len(all_jobs)))
-                    loop_results = execute_one_shot_mode()
-                    results.extend(loop_results)
-                    log_line("[LOOP %d/%d] Done in %.1fs" % (
-                        loop_num, args.loop_count, time.time() - loop_start))
+                loop_start = time.time()
+                # Count total flows from waves (each wave contains jobs)
+                total_flows = sum(len(wave) for wave in waves)
+                log_line("[LOOP %d/%d] Starting injection cycle (%d flows)" % (
+                    loop_num, args.loop_count, total_flows))
+                loop_results = execute_one_shot_mode()
+                results.extend(loop_results)
+                log_line("[LOOP %d/%d] Done in %.1fs" % (
+                    loop_num, args.loop_count, time.time() - loop_start))
                 log_line("[RECURRING] All %d loops completed" % args.loop_count)
         
         # ===================================================================
