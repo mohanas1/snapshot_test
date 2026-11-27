@@ -77,7 +77,7 @@ LOG_FILES = {
     'ipfix': OPS_LOG_DIR / "ipfix.log",          # IPFIX traffic testing (live & mock)
 }
 
-CG_REPORTS_SCRIPT_PATH = PROJECT_DIR.parent / "cost_governnance" / "cg_random_reports_download.py"
+CG_REPORTS_SCRIPT_PATH = PROJECT_DIR / "cg_random_reports_download.py"
 IPFIX_SCRIPT_PATH = PROJECT_DIR / "ipfix_test.py"
 IPFIX_LIVE_SCRIPT_PATH = PROJECT_DIR / "ipfix_live.py"
 CG_DATA_LOADER_SCRIPT_PATH = PROJECT_DIR / "trigger_data_loader_job.sh"
