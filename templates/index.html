@@ -278,6 +278,40 @@
       cursor: not-allowed;
     }
     
+    .action-center-right {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    
+    .action-center-btn-restart {
+      background: transparent;
+      border: 2px solid #EF4444;
+      color: #EF4444;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.875rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    
+    .action-center-btn-restart:hover:not(:disabled) {
+      background: #EF4444;
+      color: white;
+      box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+      transform: translateY(-1px);
+    }
+    
+    .action-center-btn-restart:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    
     .action-center-status {
       display: none;
     }
@@ -3607,6 +3641,15 @@
         </button>
       </div>
     </div>
+    <div class="action-center-right">
+      <button type="button" class="action-center-btn-restart" onclick="handleRestartService()" title="Restart Service">
+        <svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
+          <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+          <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+        </svg>
+        Restart Service
+      </button>
+    </div>
   </div>
 
   <div class="body-content">
@@ -3627,6 +3670,8 @@
       <a href="{{ url_for('ipfix_traffic') }}" class="nav-item">IPFIX Traffic</a>
       <a href="{{ url_for('cg_reports') }}" class="nav-item">CG</a>
       <a href="{{ url_for('sc_page') }}" class="nav-item">SC</a>
+      <a href="{{ url_for('data_platform_page') }}" class="nav-item">Data Platform</a>
+      <a href="{{ url_for('nats_streams_page') }}" class="nav-item">NATS Stream Monitor</a>
       <a href="{{ url_for('additional') }}" class="nav-item">Additional</a>
     </nav>
     
@@ -9307,6 +9352,98 @@
         if (fmt) el.textContent = fmt;
       });
     })();
+  </script>
+
+  <script>
+    // ═════════════════════════════════════════════════════════════════════
+    // Service Restart Handler
+    // ═════════════════════════════════════════════════════════════════════
+    
+    async function handleRestartService() {
+      const restartBtn = document.querySelector('.action-center-btn-restart');
+      if (restartBtn.disabled) return;
+      
+      try {
+        restartBtn.disabled = true;
+        
+        // First, check for running jobs
+        const response = await fetch('/api/restart-service', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: false })
+        });
+        
+        const data = await response.json();
+        
+        if (data.needs_confirmation) {
+          // Show warning modal with running jobs
+          const jobsList = data.running_jobs.map(job => 
+            `<li style="margin: 0.5rem 0;">
+              <strong>[${job.feature}]</strong> ${job.run_id}<br>
+              <small style="color: #9CA3AF;">Status: ${job.status} | ${job.pc_host || 'N/A'} | ${job.started_at || 'N/A'}</small>
+            </li>`
+          ).join('');
+          
+          const confirmed = await showConfirmModal(
+            '⚠️ Running Jobs Detected',
+            `<div style="text-align: left;">
+              <p style="margin-bottom: 1rem;">There are <strong>${data.running_jobs.length}</strong> job(s) currently running. Restarting the service will terminate them.</p>
+              <ul style="list-style: none; padding: 0; background: #1F2937; border-radius: 8px; padding: 1rem; margin: 1rem 0;">
+                ${jobsList}
+              </ul>
+              <p style="margin-top: 1rem; color: #FCA5A5;"><strong>⚠️ Warning:</strong> This action cannot be undone. All running jobs will be interrupted.</p>
+              <p style="margin-top: 0.5rem;">Do you want to continue?</p>
+            </div>`,
+            {
+              okText: 'Yes, Restart Anyway',
+              cancelText: 'Cancel',
+              isDangerous: true
+            }
+          );
+          
+          if (!confirmed) {
+            restartBtn.disabled = false;
+            return;
+          }
+          
+          // User confirmed, proceed with forced restart
+          const forceResponse = await fetch('/api/restart-service', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ force: true })
+          });
+          
+          const forceData = await forceResponse.json();
+          
+          if (forceData.success) {
+            showToast('success', 'Service Restarting', 'Service is restarting. Page will reload in 3 seconds...', 3000);
+            
+            // Wait 3 seconds then reload
+            setTimeout(() => {
+              window.location.reload();
+            }, 3000);
+          } else {
+            showToast('error', 'Restart Failed', forceData.message || 'Failed to restart service', 5000);
+            restartBtn.disabled = false;
+          }
+        } else if (data.success) {
+          // No running jobs, restart successful
+          showToast('success', 'Service Restarting', 'Service is restarting. Page will reload in 3 seconds...', 3000);
+          
+          setTimeout(() => {
+            window.location.reload();
+          }, 3000);
+        } else {
+          // Error occurred
+          showToast('error', 'Restart Failed', data.message || 'Failed to restart service', 5000);
+          restartBtn.disabled = false;
+        }
+      } catch (error) {
+        console.error('Error restarting service:', error);
+        showToast('error', 'Error', 'Failed to communicate with server: ' + error.message, 5000);
+        restartBtn.disabled = false;
+      }
+    }
   </script>
 
 </body>

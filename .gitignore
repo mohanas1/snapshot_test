@@ -2,6 +2,7 @@
 data/inventory_cache/*.json
 kubeconfigs/*
 pc_logs/*
+del/*
 temp_logbay/*
 data/ipfix_vm_lists/*
 data/recovery_points_cache/*

@@ -132,12 +132,13 @@ run_kubectl_retry() {
   done
 }
 
-resolve_pod() {
+resolve_pods() {
+  # Return ALL pods matching the prefix (for multi-replica services)
   local namespace="$1"
   local prefix="$2"
   run_kubectl_retry kubectl --kubeconfig="${KUBECONFIG_PATH}" --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" get pods -n "${namespace}" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-    | awk -v p="^${prefix}" '$0 ~ p {print; exit}'
+    | awk -v p="^${prefix}" '$0 ~ p {print}'
 }
 
 run_kexec() {
@@ -241,63 +242,74 @@ for raw_service in "${services[@]}"; do
   echo "==================================================================="
   echo "[INFO] Service: ${service} (ns=${ns}, prefix=${prefix}, dir=${log_dir})"
 
-  pod="$(resolve_pod "${ns}" "${prefix}" || true)"
-  if [[ -z "${pod}" ]]; then
-    echo "[ERROR] No pod found for ${service} (prefix ${prefix})"
+  # Get ALL pods for this service (handles multi-replica deployments)
+  mapfile -t pods < <(resolve_pods "${ns}" "${prefix}" || true)
+  if [[ "${#pods[@]}" -eq 0 ]]; then
+    echo "[ERROR] No pods found for ${service} (prefix ${prefix})"
     continue
   fi
-  echo "[INFO] Resolved pod: ${pod}"
+  echo "[INFO] Resolved ${#pods[@]} pod(s): ${pods[*]}"
 
   service_dir="${out_dir}/${service}"
   mkdir -p "${service_dir}"
 
-  status_file="${service_dir}/supervisor_status.txt"
-  {
-    echo "Service: ${service}"
-    echo "Namespace: ${ns}"
-    echo "Pod: ${pod}"
-    echo "Collected at: $(date)"
-    echo "------------------------------------------------------------"
-    run_kexec "${ns}" "${pod}" "source '${activate}' >/dev/null 2>&1 || true; supervisorctl -c '${supervisor_conf}' status | head -n 200"
-  } > "${status_file}" 2>&1 || true
-
-  mapfile -t base_names < <(
-    awk '
-      NF > 0 {
-        n=$1
-        sub(/^.*:/, "", n)
-        if (n != "") print n
-      }' "${status_file}" | sort -u
-  )
-
-  listing_file="${service_dir}/pod_log_listing.txt"
-  run_kexec "${ns}" "${pod}" "ls -1 '${log_dir}' 2>/dev/null || true" > "${listing_file}" || true
-  mapfile -t all_log_files < <(awk '/\.log$/ {print $0}' "${listing_file}" | sort -u)
-
   started_for_service=0
-  for base in "${base_names[@]}"; do
-    [[ -z "${base}" ]] && continue
-    for lf in "${all_log_files[@]}"; do
-      [[ -z "${lf}" ]] && continue
-      # Only plain *.log files (not .log.1 etc), per request.
-      if [[ "${lf}" =~ ^${base}([._-].*)?\.log$ ]]; then
-        local_out="${service_dir}/${lf}"
-        echo "[INFO] Streaming ${service}/${lf} -> ${local_out}"
-        # Run in background: tail -F inside pod, redirect to local file.
-        kubectl --kubeconfig="${KUBECONFIG_PATH}" --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" \
-          exec -n "${ns}" "${pod}" -- bash -lc "tail -F '${log_dir}/${lf}'" > "${local_out}" 2>&1 &
-        pid=$!
-        PIDS+=("${pid}")
-        STREAM_META+=("${service}:${pod}:${lf}:${pid}")
-        started_for_service=$((started_for_service + 1))
-      fi
+
+  # Process each pod replica
+  for pod in "${pods[@]}"; do
+    [[ -z "${pod}" ]] && continue
+    
+    echo "[INFO]   Processing pod: ${pod}"
+    pod_dir="${service_dir}/${pod}"
+    mkdir -p "${pod_dir}"
+
+    status_file="${pod_dir}/supervisor_status.txt"
+    {
+      echo "Service: ${service}"
+      echo "Namespace: ${ns}"
+      echo "Pod: ${pod}"
+      echo "Collected at: $(date)"
+      echo "------------------------------------------------------------"
+      run_kexec "${ns}" "${pod}" "source '${activate}' >/dev/null 2>&1 || true; supervisorctl -c '${supervisor_conf}' status | head -n 200"
+    } > "${status_file}" 2>&1 || true
+
+    mapfile -t base_names < <(
+      awk '
+        NF > 0 {
+          n=$1
+          sub(/^.*:/, "", n)
+          if (n != "") print n
+        }' "${status_file}" | sort -u
+    )
+
+    listing_file="${pod_dir}/pod_log_listing.txt"
+    run_kexec "${ns}" "${pod}" "ls -1 '${log_dir}' 2>/dev/null || true" > "${listing_file}" || true
+    mapfile -t all_log_files < <(awk '/\.log$/ {print $0}' "${listing_file}" | sort -u)
+
+    for base in "${base_names[@]}"; do
+      [[ -z "${base}" ]] && continue
+      for lf in "${all_log_files[@]}"; do
+        [[ -z "${lf}" ]] && continue
+        # Only plain *.log files (not .log.1 etc), per request.
+        if [[ "${lf}" =~ ^${base}([._-].*)?\.log$ ]]; then
+          local_out="${pod_dir}/${lf}"
+          echo "[INFO]     Streaming ${pod}/${lf} -> ${local_out}"
+          # Run in background: tail -F inside pod, redirect to local file.
+          kubectl --kubeconfig="${KUBECONFIG_PATH}" --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" \
+            exec -n "${ns}" "${pod}" -- bash -lc "tail -F '${log_dir}/${lf}'" > "${local_out}" 2>&1 &
+          pid=$!
+          PIDS+=("${pid}")
+          STREAM_META+=("${service}:${pod}:${lf}:${pid}")
+          started_for_service=$((started_for_service + 1))
+        fi
+      done
     done
   done
 
   if [[ "${started_for_service}" -eq 0 ]]; then
     echo "[WARN] No matching *.log files found to stream for ${service}"
   else
-    echo "[INFO] Started ${started_for_service} live stream(s) for ${service}"
+    echo "[INFO] Started ${started_for_service} live stream(s) across ${#pods[@]} pod(s) for ${service}"
   fi
 done
 

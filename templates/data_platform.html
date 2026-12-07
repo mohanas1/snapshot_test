@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Data Platform Analyzer | Nutanix Operations</title>
+  <style>
+    :root {
+      --bg-main: #f6f8fb;
+      --card-bg: #ffffff;
+      --text-primary: #1f2937;
+      --text-muted: #6b7280;
+      --sidebar-bg: #1A1A40;
+      --sidebar-active: #2D325A;
+      --border-gray: #e5e7eb;
+      --primary-blue: #3b82f6;
+      --danger: #dc2626;
+      --success: #059669;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg-main); color: var(--text-primary); }
+    .top-header { position: fixed; top: 0; left: 0; right: 0; height: 3.5rem; background: linear-gradient(135deg, #024DA1 0%, #1A1A40 100%); box-shadow: 0 2px 8px rgba(0,0,0,0.15); z-index: 100; display: flex; align-items: center; padding: 0 1.5rem; justify-content: space-between; }
+    .top-header-brand { font-size: 1.1rem; font-weight: 700; color: white; text-decoration: none; display: flex; align-items: center; gap: 0.5rem; }
+    .top-header-right { display: flex; align-items: center; gap: 0.75rem; }
+    .btn-restart { background: transparent; border: 2px solid #EF4444; color: #EF4444; padding: 0.4rem 0.9rem; border-radius: 8px; font-weight: 600; font-size: 0.85rem; cursor: pointer; transition: all 0.2s; display: flex; align-items: center; gap: 0.5rem; }
+    .btn-restart:hover:not(:disabled) { background: #EF4444; color: white; box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3); transform: translateY(-1px); }
+    .btn-restart:disabled { opacity: 0.5; cursor: not-allowed; }
+    .body-content { display: flex; min-height: 100vh; padding-top: 3.5rem; }
+    .sidebar { width: 260px; background: var(--sidebar-bg); color: #fff; padding: 1rem 0; flex-shrink: 0; }
+    .sidebar-brand { padding: 0 1.2rem 1rem; font-weight: 700; font-size: 1.05rem; border-bottom: 1px solid rgba(255,255,255,0.12); }
+    .sidebar-nav { padding: 1rem 0.6rem; }
+    .nav-group-title { color: #9ca3af; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.06em; padding: 0 0.7rem 0.5rem; }
+    .nav-item { display: block; color: #d1d5db; text-decoration: none; padding: 0.68rem 0.7rem; border-radius: 8px; margin-bottom: 0.3rem; }
+    .nav-item:hover { background: #23234a; color: #fff; }
+    .nav-item.active { background: var(--sidebar-active); color: #fff; }
+    .main-content { flex: 1; padding: 1.5rem; min-width: 0; }
+    .card { background: var(--card-bg); border: 1px solid var(--border-gray); border-radius: 12px; padding: 1.2rem; margin-bottom: 1rem; }
+    h1 { margin: 0 0 0.3rem; font-size: 1.7rem; }
+    .sub { color: var(--text-muted); margin: 0 0 1rem; font-size: 0.9rem; }
+    .section-title { font-size: 1.1rem; margin: 0 0 0.75rem; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.9rem; }
+    label { display: block; font-weight: 600; margin-bottom: 0.35rem; font-size: 0.9rem; }
+    input, select, textarea { width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.5rem 0.62rem; font-size: 0.92rem; background: #fff; color: #111827; font-family: inherit; }
+    .help { color: var(--text-muted); font-size: 0.8rem; margin-top: 0.3rem; }
+    .actions { margin-top: 1rem; display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
+    .btn { border: 1px solid transparent; border-radius: 8px; padding: 0.55rem 0.9rem; font-size: 0.9rem; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-primary { background: var(--primary-blue); color: #fff; }
+    .btn-secondary { background: #f3f4f6; border-color: #d1d5db; color: #111827; }
+    .msg { font-size: 0.88rem; margin-top: 0.5rem; }
+    .msg.error { color: var(--danger); }
+    .msg.success { color: var(--success); }
+    
+    /* Data Flow Diagram */
+    .flow-diagram { background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 10px; padding: 1.5rem; margin: 1rem 0; }
+    .flow-row { display: flex; align-items: center; justify-content: center; margin: 0.75rem 0; gap: 0.5rem; }
+    .flow-node { background: white; border: 2px solid var(--primary-blue); border-radius: 8px; padding: 0.5rem 1rem; font-weight: 600; font-size: 0.85rem; color: var(--text-primary); min-width: 140px; text-align: center; }
+    .flow-arrow { color: var(--text-muted); font-size: 1.5rem; }
+    .flow-split { display: flex; flex-direction: column; gap: 0.5rem; }
+    .flow-branch { display: flex; align-items: center; gap: 0.5rem; }
+    .flow-node.receiver { border-color: #10b981; }
+    .flow-node.nats { border-color: #8b5cf6; }
+    .flow-node.processor { border-color: #f59e0b; }
+    .flow-node.service { border-color: #3b82f6; }
+    .flow-node.storage { border-color: #ef4444; }
+    
+    .log-box { margin: 0; min-height: 220px; max-height: 480px; overflow: auto; background: #111827; color: #e5e7eb; border-radius: 8px; padding: 0.85rem; font-family: ui-monospace, monospace; font-size: 0.82rem; white-space: pre-wrap; word-break: break-word; }
+    .stats { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0.85rem 0; }
+    .stat { background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 999px; padding: 0.25rem 0.65rem; font-size: 0.8rem; color: #374151; }
+    
+    .pod-selector { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0; }
+    .pod-chip { background: #f3f4f6; border: 2px solid #d1d5db; border-radius: 999px; padding: 0.35rem 0.75rem; font-size: 0.85rem; cursor: pointer; transition: all 0.2s; }
+    .pod-chip:hover { background: #e5e7eb; }
+    .pod-chip.selected { background: var(--primary-blue); border-color: var(--primary-blue); color: white; }
+    
+    .time-presets { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0; }
+    .time-preset { background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 6px; padding: 0.35rem 0.65rem; font-size: 0.85rem; cursor: pointer; transition: all 0.2s; }
+    .time-preset:hover { background: #e5e7eb; }
+    .time-preset.active { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="top-header">
+    <a href="{{ url_for('index') }}" class="top-header-brand">⚡ Nutanix Operations</a>
+    <div class="top-header-right">
+      <button type="button" class="btn-restart" onclick="handleRestartService()" title="Restart Service">
+        <svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
+          <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+          <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+        </svg>
+        Restart Service
+      </button>
+    </div>
+  </div>
+  
+  <div class="body-content">
+    <div class="sidebar">
+      <div class="sidebar-brand">Nutanix Operations</div>
+      <nav class="sidebar-nav">
+        <div class="nav-group-title">VM MANAGEMENT</div>
+        <a href="{{ url_for('index') }}" class="nav-item">Bulk Snapshots</a>
+        <a href="{{ url_for('recovery_points') }}" class="nav-item">Recovery Points Analysis</a>
+        <a href="{{ url_for('fetch_logs') }}" class="nav-item">Fluentd Log Fetcher</a>
+        <a href="{{ url_for('ipfix_traffic') }}" class="nav-item">IPFIX Traffic</a>
+        <a href="{{ url_for('cg_reports') }}" class="nav-item">CG</a>
+        <a href="{{ url_for('sc_page') }}" class="nav-item">SC</a>
+        <a href="{{ url_for('data_platform_page') }}" class="nav-item active">Data Platform</a>
+        <a href="{{ url_for('nats_streams_page') }}" class="nav-item">NATS Stream Monitor</a>
+        <a href="{{ url_for('additional') }}" class="nav-item">Additional</a>
+      </nav>
+    </div>
+
+    <div class="main-content">
+      <h1>Data Platform Analyzer</h1>
+      <p class="sub">Analyze config data processor flow and component logs</p>
+
+      <!-- Data Flow Diagram -->
+      <div class="card">
+        <h3 class="section-title">📊 Config Data Flow Architecture</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-node receiver">Infra Receiver</div>
+            <div class="flow-arrow">→</div>
+            <div class="flow-node nats">NATS</div>
+            <div class="flow-arrow">→</div>
+            <div class="flow-node processor">Data Processor</div>
+            <div class="flow-arrow">→</div>
+            <div class="flow-split">
+              <div class="flow-branch">
+                <div class="flow-node service">DCIS</div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-split">
+                  <div class="flow-node storage">IDF</div>
+                  <div class="flow-node storage">ClickHouse</div>
+                  <div class="flow-node storage">ArcadeDB</div>
+                </div>
+              </div>
+              <div class="flow-branch">
+                <div class="flow-node service">DMIS</div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-split">
+                  <div class="flow-node storage">IDF</div>
+                  <div class="flow-node storage">ClickHouse</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-gray); font-size: 0.85rem; color: var(--text-muted);">
+            <strong>Legend:</strong>
+            <span style="color: #10b981; margin-left: 1rem;">■ Receiver</span>
+            <span style="color: #8b5cf6; margin-left: 1rem;">■ NATS</span>
+            <span style="color: #f59e0b; margin-left: 1rem;">■ Processor</span>
+            <span style="color: #3b82f6; margin-left: 1rem;">■ Service</span>
+            <span style="color: #ef4444; margin-left: 1rem;">■ Storage</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pod Selection -->
+      <div class="card">
+        <h3 class="section-title">🔍 Select Components to Analyze</h3>
+        <div class="grid">
+          <div>
+            <label for="pc-ip">PC IP / Kubeconfig</label>
+            <input type="text" id="pc-ip" placeholder="10.x.x.x" />
+            <div class="help">Leave empty to use default kubeconfig</div>
+          </div>
+          <div>
+            <label for="namespace">Namespace</label>
+            <select id="namespace">
+              <option value="ntnx-ncm-common">ntnx-ncm-common</option>
+              <option value="ntnx-ncm-datastore">ntnx-ncm-datastore</option>
+              <option value="nc-system">nc-system</option>
+              <option value="domain-manager">domain-manager</option>
+            </select>
+          </div>
+        </div>
+        
+        <div style="margin-top: 1rem;">
+          <label>Select Pods to Analyze:</label>
+          <div class="pod-selector">
+            <div class="pod-chip" data-pod="nutanix-infra-data-receiver">Infra Receiver</div>
+            <div class="pod-chip selected" data-pod="ncm-data-processor">Data Processor</div>
+            <div class="pod-chip" data-pod="dcis">DCIS</div>
+            <div class="pod-chip" data-pod="dmis">DMIS</div>
+            <div class="pod-chip" data-pod="idf-statefulset">IDF</div>
+            <div class="pod-chip" data-pod="ncm-platform-arcadedb">ArcadeDB</div>
+          </div>
+        </div>
+        
+        <div style="margin-top: 1rem;">
+          <label>Time Range:</label>
+          <div class="time-presets">
+            <div class="time-preset" data-minutes="5">Last 5 min</div>
+            <div class="time-preset active" data-minutes="15">Last 15 min</div>
+            <div class="time-preset" data-minutes="30">Last 30 min</div>
+            <div class="time-preset" data-minutes="60">Last 1 hour</div>
+            <div class="time-preset" data-minutes="180">Last 3 hours</div>
+          </div>
+        </div>
+        
+        <div class="actions">
+          <button class="btn btn-primary" onclick="fetchLogs()">Fetch Logs</button>
+          <button class="btn btn-secondary" onclick="clearLogs()">Clear</button>
+          <div id="fetch-msg" class="msg"></div>
+        </div>
+      </div>
+
+      <!-- Logs Display -->
+      <div class="card">
+        <h3 class="section-title">📄 Component Logs</h3>
+        <div class="stats" id="log-stats"></div>
+        <div class="log-box" id="log-output">Click "Fetch Logs" to retrieve component logs...</div>
+      </div>
+
+      <!-- Analysis Section -->
+      <div class="card">
+        <h3 class="section-title">🔬 Log Analysis</h3>
+        <div class="grid">
+          <div>
+            <label for="filter-level">Filter by Level</label>
+            <select id="filter-level">
+              <option value="">All Levels</option>
+              <option value="ERROR">ERROR</option>
+              <option value="WARN">WARN</option>
+              <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
+            </select>
+          </div>
+          <div>
+            <label for="search-text">Search Text</label>
+            <input type="text" id="search-text" placeholder="Search in logs..." />
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" onclick="applyFilters()">Apply Filters</button>
+          <button class="btn btn-secondary" onclick="downloadLogs()">Download Logs</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentLogs = '';
+    let selectedPods = ['ncm-data-processor'];
+    let selectedMinutes = 15;
+
+    // Pod selection
+    document.querySelectorAll('.pod-chip').forEach(chip => {
+      chip.addEventListener('click', function() {
+        const pod = this.getAttribute('data-pod');
+        if (this.classList.contains('selected')) {
+          this.classList.remove('selected');
+          selectedPods = selectedPods.filter(p => p !== pod);
+        } else {
+          this.classList.add('selected');
+          selectedPods.push(pod);
+        }
+      });
+    });
+
+    // Time preset selection
+    document.querySelectorAll('.time-preset').forEach(preset => {
+      preset.addEventListener('click', function() {
+        document.querySelectorAll('.time-preset').forEach(p => p.classList.remove('active'));
+        this.classList.add('active');
+        selectedMinutes = parseInt(this.getAttribute('data-minutes'));
+      });
+    });
+
+    async function fetchLogs() {
+      const msgEl = document.getElementById('fetch-msg');
+      const logOutput = document.getElementById('log-output');
+      const pcIp = document.getElementById('pc-ip').value.trim();
+      const namespace = document.getElementById('namespace').value;
+      
+      if (selectedPods.length === 0) {
+        msgEl.textContent = 'Please select at least one pod';
+        msgEl.className = 'msg error';
+        return;
+      }
+      
+      msgEl.textContent = 'Fetching logs...';
+      msgEl.className = 'msg';
+      logOutput.textContent = 'Fetching logs from selected pods...';
+      
+      try {
+        const response = await fetch('/api/data_platform/logs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pc_ip: pcIp,
+            namespace: namespace,
+            pods: selectedPods,
+            minutes: selectedMinutes
+          })
+        });
+        
+        const result = await response.json();
+        
+        if (result.ok) {
+          currentLogs = result.logs || '';
+          logOutput.textContent = currentLogs || 'No logs found';
+          msgEl.textContent = `✓ Fetched ${result.line_count || 0} lines`;
+          msgEl.className = 'msg success';
+          
+          // Update stats
+          updateStats(result);
+        } else {
+          msgEl.textContent = result.error || 'Failed to fetch logs';
+          msgEl.className = 'msg error';
+          logOutput.textContent = 'Error: ' + (result.error || 'Unknown error');
+        }
+      } catch (error) {
+        msgEl.textContent = 'Error: ' + error.message;
+        msgEl.className = 'msg error';
+        logOutput.textContent = 'Error: ' + error.message;
+      }
+    }
+
+    function updateStats(result) {
+      const statsEl = document.getElementById('log-stats');
+      const stats = result.stats || {};
+      
+      let html = '';
+      if (stats.total_lines) html += `<span class="stat">📊 ${stats.total_lines} lines</span>`;
+      if (stats.errors) html += `<span class="stat" style="color: #ef4444;">❌ ${stats.errors} errors</span>`;
+      if (stats.warnings) html += `<span class="stat" style="color: #f59e0b;">⚠️ ${stats.warnings} warnings</span>`;
+      if (stats.pods) html += `<span class="stat">🔧 ${stats.pods.length} pods</span>`;
+      
+      statsEl.innerHTML = html;
+    }
+
+    function clearLogs() {
+      currentLogs = '';
+      document.getElementById('log-output').textContent = 'Click "Fetch Logs" to retrieve component logs...';
+      document.getElementById('log-stats').innerHTML = '';
+      document.getElementById('fetch-msg').textContent = '';
+    }
+
+    function applyFilters() {
+      const level = document.getElementById('filter-level').value;
+      const searchText = document.getElementById('search-text').value.toLowerCase();
+      
+      if (!currentLogs) {
+        alert('No logs to filter. Please fetch logs first.');
+        return;
+      }
+      
+      let filtered = currentLogs;
+      const lines = filtered.split('\n');
+      let result = [];
+      
+      for (const line of lines) {
+        let include = true;
+        
+        // Filter by level
+        if (level && !line.includes(level)) {
+          include = false;
+        }
+        
+        // Filter by search text
+        if (searchText && !line.toLowerCase().includes(searchText)) {
+          include = false;
+        }
+        
+        if (include) {
+          result.push(line);
+        }
+      }
+      
+      document.getElementById('log-output').textContent = result.join('\n') || 'No matching logs found';
+    }
+
+    function downloadLogs() {
+      if (!currentLogs) {
+        alert('No logs to download');
+        return;
+      }
+      
+      const blob = new Blob([currentLogs], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `data_platform_logs_${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // Service Restart Handler
+    async function handleRestartService() {
+      const restartBtn = document.querySelector('.btn-restart');
+      if (restartBtn.disabled) return;
+      
+      const confirmed = confirm('⚠️ This will restart the service and may interrupt running jobs.\n\nDo you want to continue?');
+      if (!confirmed) return;
+      
+      try {
+        restartBtn.disabled = true;
+        
+        const response = await fetch('/api/restart-service', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true })
+        });
+        
+        const data = await response.json();
+        
+        if (data.success) {
+          alert('✅ Service is restarting. Page will reload in 3 seconds...');
+          setTimeout(() => {
+            window.location.reload();
+          }, 3000);
+        } else {
+          alert('❌ Failed to restart service: ' + (data.message || 'Unknown error'));
+          restartBtn.disabled = false;
+        }
+      } catch (error) {
+        console.error('Error restarting service:', error);
+        alert('❌ Failed to communicate with server: ' + error.message);
+        restartBtn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>

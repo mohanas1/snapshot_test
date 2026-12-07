@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NATS Stream Monitor | Nutanix Operations</title>
+  <style>
+    :root {
+      --bg-main: #f6f8fb;
+      --card-bg: #ffffff;
+      --text-primary: #1f2937;
+      --text-muted: #6b7280;
+      --sidebar-bg: #1A1A40;
+      --sidebar-active: #2D325A;
+      --border-gray: #e5e7eb;
+      --primary-blue: #3b82f6;
+      --danger: #dc2626;
+      --success: #059669;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg-main); color: var(--text-primary); }
+    .top-header { position: fixed; top: 0; left: 0; right: 0; height: 3.5rem; background: linear-gradient(135deg, #024DA1 0%, #1A1A40 100%); box-shadow: 0 2px 8px rgba(0,0,0,0.15); z-index: 100; display: flex; align-items: center; padding: 0 1.5rem; justify-content: space-between; }
+    .top-header-brand { font-size: 1.1rem; font-weight: 700; color: white; text-decoration: none; display: flex; align-items: center; gap: 0.5rem; }
+    .top-header-right { display: flex; align-items: center; gap: 0.75rem; }
+    .btn-restart { background: transparent; border: 2px solid #EF4444; color: #EF4444; padding: 0.4rem 0.9rem; border-radius: 8px; font-weight: 600; font-size: 0.85rem; cursor: pointer; transition: all 0.2s; display: flex; align-items: center; gap: 0.5rem; }
+    .btn-restart:hover:not(:disabled) { background: #EF4444; color: white; box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3); transform: translateY(-1px); }
+    .btn-restart:disabled { opacity: 0.5; cursor: not-allowed; }
+    .body-content { display: flex; min-height: 100vh; padding-top: 3.5rem; }
+    .sidebar { width: 260px; background: var(--sidebar-bg); color: #fff; padding: 1rem 0; flex-shrink: 0; }
+    .sidebar-brand { padding: 0 1.2rem 1rem; font-weight: 700; font-size: 1.05rem; border-bottom: 1px solid rgba(255,255,255,0.12); }
+    .sidebar-nav { padding: 1rem 0.6rem; }
+    .nav-group-title { color: #9ca3af; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.06em; padding: 0 0.7rem 0.5rem; }
+    .nav-item { display: block; color: #d1d5db; text-decoration: none; padding: 0.68rem 0.7rem; border-radius: 8px; margin-bottom: 0.3rem; }
+    .nav-item:hover { background: #23234a; color: #fff; }
+    .nav-item.active { background: var(--sidebar-active); color: #fff; }
+    .main-content { flex: 1; padding: 1.5rem; min-width: 0; }
+    .card { background: var(--card-bg); border: 1px solid var(--border-gray); border-radius: 12px; padding: 1.2rem; margin-bottom: 1rem; }
+    h1 { margin: 0 0 0.3rem; font-size: 1.7rem; }
+    .sub { color: var(--text-muted); margin: 0 0 1rem; }
+    .section-title { font-size: 1.1rem; margin: 0 0 0.75rem; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.9rem; }
+    label { display: block; font-weight: 600; margin-bottom: 0.35rem; font-size: 0.9rem; }
+    input, select, textarea {
+      width: 100%;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 0.5rem 0.62rem;
+      font-size: 0.92rem;
+      background: #fff;
+      color: #111827;
+      font-family: inherit;
+    }
+    .help { color: var(--text-muted); font-size: 0.8rem; margin-top: 0.3rem; }
+    .actions { margin-top: 1rem; display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
+    .btn { border: 1px solid transparent; border-radius: 8px; padding: 0.55rem 0.9rem; font-size: 0.9rem; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-primary { background: var(--primary-blue); color: #fff; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-secondary { background: #f3f4f6; border-color: #d1d5db; color: #111827; }
+    .btn-success { background: var(--success); color: #fff; }
+    .msg { font-size: 0.88rem; color: var(--text-muted); margin-top: 0.5rem; line-height: 1.5; }
+    .msg.error { color: var(--danger); background: #fee2e2; padding: 0.75rem 1rem; border-radius: 6px; border-left: 3px solid var(--danger); }
+    .msg.error code { background: #fff; padding: 0.15rem 0.4rem; border-radius: 3px; font-family: ui-monospace, monospace; font-size: 0.85em; border: 1px solid #fca5a5; }
+    .msg.success { color: var(--success); }
+    
+    .table-wrap { overflow-x: auto; margin-top: 1rem; }
+    table { width: 100%; border-collapse: collapse; min-width: 860px; }
+    th, td { border-bottom: 1px solid var(--border-gray); padding: 0.55rem 0.45rem; text-align: left; font-size: 0.86rem; vertical-align: middle; }
+    th { background: #f8fafc; font-size: 0.78rem; letter-spacing: 0.02em; color: #4b5563; font-weight: 600; }
+    .badge { display: inline-block; border-radius: 999px; padding: 0.05rem 0.45rem; font-size: 0.75rem; font-weight: 700; background: #e5e7eb; color: #374151; }
+    .badge-success { background: #dcfce7; color: #15803d; }
+    .badge-warning { background: #fef3c7; color: #92400e; }
+    .badge-info { background: #dbeafe; color: #1e40af; }
+    
+    .pc-card { background: var(--card-bg); border: 1px solid var(--border-gray); border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+    .pc-card-header { display: flex; justify-content: space-between; align-items: start; margin-bottom: 0.75rem; }
+    .pc-card-title { font-size: 1.1rem; font-weight: 600; margin: 0; }
+    .pc-card-desc { color: var(--text-muted); font-size: 0.85rem; margin: 0.25rem 0 0; }
+    .pc-card-meta { display: flex; gap: 1rem; margin: 0.75rem 0; font-size: 0.85rem; }
+    .pc-card-meta-item { color: var(--text-muted); }
+    .pc-card-meta-label { font-weight: 600; color: var(--text-primary); }
+    .pc-card-actions { display: flex; gap: 0.5rem; }
+    
+    .stream-row { background: #fff; border-bottom: 1px solid var(--border-gray); padding: 0.5rem; display: flex; justify-content: space-between; align-items: center; }
+    .stream-row:hover { background: #f9fafb; }
+    .stream-info { flex: 1; }
+    .stream-name { font-weight: 600; font-size: 0.95rem; color: var(--text-primary); font-family: ui-monospace, monospace; }
+    .stream-stats { display: flex; gap: 1rem; margin-top: 0.25rem; font-size: 0.8rem; color: var(--text-muted); }
+    .stream-stat-item { display: flex; align-items: center; gap: 0.3rem; }
+    .stream-actions { display: flex; gap: 0.5rem; }
+    
+    .btn-sm { padding: 0.35rem 0.65rem; font-size: 0.8rem; }
+    
+    .empty { color: var(--text-muted); padding: 2rem; text-align: center; font-size: 0.9rem; }
+    
+    .modal { display: none; position: fixed; z-index: 10000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.6); }
+    .modal.show { display: block; }
+    .modal-content { background-color: #fefefe; margin: 3% auto; padding: 0; border-radius: 12px; width: 90%; max-width: 600px; box-shadow: 0 8px 32px rgba(0,0,0,0.2); }
+    .modal-header { padding: 1.2rem 1.5rem; border-bottom: 1px solid var(--border-gray); display: flex; justify-content: space-between; align-items: center; background: linear-gradient(135deg, #007cba 0%, #0063a6 100%); color: white; border-radius: 12px 12px 0 0; }
+    .modal-header h2 { margin: 0; font-size: 1.3rem; }
+    .modal-close { color: white; font-size: 2rem; font-weight: 300; cursor: pointer; background: none; border: none; padding: 0; line-height: 1; opacity: 0.8; }
+    .modal-close:hover { opacity: 1; }
+    .modal-body { padding: 1.5rem; }
+    
+    .filters { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1rem; }
+    .filters label { margin-bottom: 0; }
+    .filters select { width: auto; min-width: 180px; }
+    
+    .loading { color: var(--text-muted); padding: 1rem; text-align: center; }
+    .spinner { display: inline-block; width: 1.2rem; height: 1.2rem; border: 2px solid rgba(0,0,0,0.1); border-top-color: var(--primary-blue); border-radius: 50%; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    
+    .tooltip {
+      position: relative;
+      display: inline-block;
+    }
+    
+    .tooltip .tooltiptext {
+      visibility: hidden;
+      width: 300px;
+      background-color: #1f2937;
+      color: #fff;
+      text-align: left;
+      border-radius: 8px;
+      padding: 0.75rem;
+      position: absolute;
+      z-index: 1;
+      bottom: 125%;
+      left: 50%;
+      margin-left: -150px;
+      opacity: 0;
+      transition: opacity 0.3s;
+      font-size: 0.8rem;
+      line-height: 1.4;
+    }
+    
+    .tooltip .tooltiptext::after {
+      content: "";
+      position: absolute;
+      top: 100%;
+      left: 50%;
+      margin-left: -5px;
+      border-width: 5px;
+      border-style: solid;
+      border-color: #1f2937 transparent transparent transparent;
+    }
+    
+    .tooltip:hover .tooltiptext {
+      visibility: visible;
+      opacity: 1;
+    }
+    
+    .view-more-btn { text-align: center; padding: 0.75rem; }
+    
+    .chart-placeholder {
+      background: #f9fafb;
+      border: 2px dashed var(--border-gray);
+      border-radius: 8px;
+      padding: 2rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="top-header">
+    <a href="{{ url_for('index') }}" class="top-header-brand">⚡ Nutanix Operations</a>
+    <div class="top-header-right">
+      <button type="button" class="btn-restart" onclick="handleRestartService()" title="Restart Service">
+        <svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
+          <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+          <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+        </svg>
+        Restart Service
+      </button>
+    </div>
+  </div>
+  <div class="body-content">
+    <!-- Sidebar -->
+    <div class="sidebar">
+      <div class="sidebar-brand">
+        Nutanix Operations
+      </div>
+      
+      <nav class="sidebar-nav">
+        <div class="nav-group-title">VM MANAGEMENT</div>
+        <a href="/" class="nav-item">Bulk Snapshots</a>
+        <a href="#" class="nav-item">Snapshot History</a>
+        <a href="#" class="nav-item">Disk Operations</a>
+        <a href="/recovery_points" class="nav-item">Recovery Points Analysis</a>
+        <a href="/fetch_logs" class="nav-item">Fluentd Log Fetcher</a>
+        <a href="/ipfix" class="nav-item">IPFIX Traffic</a>
+        <a href="#" class="nav-item">CG</a>
+        <a href="#" class="nav-item">SC</a>
+        <a href="#" class="nav-item">Data Platform</a>
+        <a href="/nats_streams" class="nav-item active">NATS Stream Monitor</a>
+        <a href="/additional" class="nav-item">Additional</a>
+      </nav>
+    </div>
+
+    <!-- Main Content -->
+    <div class="main-content">
+      <h1>NATS Stream Monitor</h1>
+      <p class="sub">Monitor NATS streams across multiple Prism Central clusters</p>
+
+      <!-- Add PC Form -->
+      <div class="card">
+        <h3 class="section-title">Add Prism Central</h3>
+        <div class="grid">
+          <div>
+            <label for="pc-ip">PC IP Address *</label>
+            <input type="text" id="pc-ip" placeholder="10.x.x.x" />
+          </div>
+          <div>
+            <label for="pc-desc">Description</label>
+            <input type="text" id="pc-desc" placeholder="Dev PC Cluster" />
+          </div>
+          <div>
+            <label for="pc-username">Username</label>
+            <input type="text" id="pc-username" value="nutanix" />
+          </div>
+          <div>
+            <label for="pc-password">Password</label>
+            <input type="text" id="pc-password" value="nutanix/4u" />
+            <div class="help">Password is not hidden for quick visibility</div>
+          </div>
+          <div>
+            <label for="pc-frequency">Refresh Frequency (minutes)</label>
+            <input type="number" id="pc-frequency" value="5" min="1" />
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" onclick="addPC()">Add PC</button>
+          <div id="add-pc-msg" class="msg"></div>
+        </div>
+      </div>
+
+      <!-- PC List -->
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+          <h3 class="section-title" style="margin: 0;">Configured Prism Centrals</h3>
+          <button class="btn btn-secondary" onclick="loadPCs()">🔄 Refresh All</button>
+        </div>
+        <div id="pc-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stream Details Modal -->
+  <div id="stream-modal" class="modal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>Stream: <span id="modal-stream-name"></span></h2>
+        <button class="modal-close" onclick="closeStreamModal()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="stream-details"></div>
+        <div class="chart-placeholder">
+          📊 Time-series graph will be displayed here<br>
+          <small>Showing message count vs time</small>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let allPCs = [];
+    let streamDataCache = {};
+
+    // Load PCs on page load
+    window.addEventListener('DOMContentLoaded', () => {
+      loadPCs();
+    });
+
+    async function addPC() {
+      const pcIp = document.getElementById('pc-ip').value.trim();
+      const description = document.getElementById('pc-desc').value.trim();
+      const username = document.getElementById('pc-username').value.trim();
+      const password = document.getElementById('pc-password').value.trim();
+      const frequency = parseInt(document.getElementById('pc-frequency').value);
+      
+      const msgEl = document.getElementById('add-pc-msg');
+      
+      if (!pcIp) {
+        msgEl.textContent = 'PC IP is required';
+        msgEl.className = 'msg error';
+        return;
+      }
+      
+      msgEl.textContent = 'Adding PC...';
+      msgEl.className = 'msg';
+      
+      try {
+        const response = await fetch('/api/nats/pc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pc_ip: pcIp, description, username, password, frequency })
+        });
+        
+        const result = await response.json();
+        
+        if (result.ok) {
+          msgEl.textContent = 'PC added successfully!';
+          msgEl.className = 'msg success';
+          document.getElementById('pc-ip').value = '';
+          document.getElementById('pc-desc').value = '';
+          setTimeout(() => {
+            msgEl.textContent = '';
+            loadPCs();
+          }, 2000);
+        } else {
+          msgEl.textContent = result.error || 'Failed to add PC';
+          msgEl.className = 'msg error';
+        }
+      } catch (error) {
+        msgEl.textContent = 'Error: ' + error.message;
+        msgEl.className = 'msg error';
+      }
+    }
+
+    async function loadPCs() {
+      try {
+        const response = await fetch('/api/nats/pcs');
+        const result = await response.json();
+        
+        if (result.ok) {
+          allPCs = result.pcs;
+          renderPCList();
+        }
+      } catch (error) {
+        console.error('Error loading PCs:', error);
+      }
+    }
+
+    function renderPCList() {
+      const listEl = document.getElementById('pc-list');
+      
+      if (allPCs.length === 0) {
+        listEl.innerHTML = '<div class="empty">No Prism Central clusters configured yet. Add one above to get started.</div>';
+        return;
+      }
+      
+      listEl.innerHTML = allPCs.map(pc => `
+        <div class="pc-card">
+          <div class="pc-card-header">
+            <div>
+              <h4 class="pc-card-title">${pc.pc_ip}</h4>
+              <p class="pc-card-desc">${pc.description || 'No description'}</p>
+            </div>
+            <div class="pc-card-actions">
+              <button class="btn btn-sm btn-primary" onclick="fetchStreams('${pc.pc_ip}')">Fetch Streams</button>
+              <button class="btn btn-sm btn-danger" onclick="deletePC('${pc.pc_ip}')">Delete</button>
+            </div>
+          </div>
+          <div class="pc-card-meta">
+            <span class="pc-card-meta-item"><span class="pc-card-meta-label">Frequency:</span> ${pc.frequency} min</span>
+            <span class="pc-card-meta-item"><span class="pc-card-meta-label">Last Fetch:</span> ${pc.last_fetch ? new Date(pc.last_fetch).toLocaleString() : 'Never'}</span>
+            <span class="pc-card-meta-item"><span class="pc-card-meta-label">Status:</span> <span class="badge badge-success">${pc.status}</span></span>
+          </div>
+          <div id="streams-${pc.pc_ip.replace(/\./g, '_')}" class="streams-container"></div>
+        </div>
+      `).join('');
+    }
+
+    async function fetchStreams(pcIp, hours = 6) {
+      const containerId = `streams-${pcIp.replace(/\./g, '_')}`;
+      const container = document.getElementById(containerId);
+      
+      container.innerHTML = '<div class="loading"><span class="spinner"></span> Fetching NATS streams...</div>';
+      
+      try {
+        const response = await fetch(`/api/nats/streams/${pcIp}?hours=${hours}`);
+        const result = await response.json();
+        
+        if (result.ok) {
+          streamDataCache[pcIp] = result;
+          renderStreams(pcIp, result, hours);
+        } else {
+          // Format error message nicely if it contains diagnostics
+          let errorHtml = result.error;
+          let troubleshooting = '';
+          
+          if (errorHtml.includes(' | ')) {
+            const parts = errorHtml.split(' | ');
+            errorHtml = `<strong>❌ ${parts[0]}</strong>`;
+            if (parts.length > 1) {
+              errorHtml += '<br><br><strong>📊 Diagnostics:</strong><ul style="margin: 0.5rem 0 0 1.5rem; line-height: 1.6;">';
+              for (let i = 1; i < parts.length; i++) {
+                errorHtml += `<li>${parts[i]}</li>`;
+              }
+              errorHtml += '</ul>';
+            }
+            
+            // Add troubleshooting tips for common issues
+            if (errorHtml.includes('deployment not found')) {
+              troubleshooting = `
+                <br><br><strong>💡 Troubleshooting Tips:</strong>
+                <ul style="margin: 0.5rem 0 0 1.5rem; line-height: 1.6;">
+                  <li>Verify this PC has NATS installed in the <code>ntnx-ncm-datastore</code> namespace</li>
+                  <li>Check if the deployment exists: <code>kubectl get deploy -n ntnx-ncm-datastore</code></li>
+                  <li>Contact your Prism Central administrator if NATS is not installed</li>
+                  <li>Alternative: Try accessing NATS through a different PC that has it installed</li>
+                </ul>
+              `;
+            } else if (errorHtml.includes('Namespace') && errorHtml.includes('does not exist')) {
+              troubleshooting = `
+                <br><br><strong>💡 Troubleshooting Tips:</strong>
+                <ul style="margin: 0.5rem 0 0 1.5rem; line-height: 1.6;">
+                  <li>The namespace <code>ntnx-ncm-datastore</code> is missing on this cluster</li>
+                  <li>This PC may not be a fully configured NCM cluster</li>
+                  <li>Verify this is the correct PC IP address</li>
+                  <li>Check cluster version - NATS monitoring may not be available in this version</li>
+                </ul>
+              `;
+            }
+          }
+          
+          container.innerHTML = `<div class="msg error">${errorHtml}${troubleshooting}</div>`;
+        }
+      } catch (error) {
+        container.innerHTML = `<div class="msg error">Error: ${error.message}</div>`;
+      }
+    }
+
+    function renderStreams(pcIp, data, hours) {
+      const containerId = `streams-${pcIp.replace(/\./g, '_')}`;
+      const container = document.getElementById(containerId);
+      
+      const streams = data.streams || [];
+      const allStreams = data.all_streams || [];
+      
+      if (streams.length === 0) {
+        container.innerHTML = `<div class="empty">No streams with activity in the last ${hours} hours</div>`;
+        return;
+      }
+      
+      let html = `
+        <div class="filters">
+          <label>Show streams active within:</label>
+          <select onchange="fetchStreams('${pcIp}', this.value)">
+            <option value="1" ${hours == 1 ? 'selected' : ''}>1 hour</option>
+            <option value="6" ${hours == 6 ? 'selected' : ''}>6 hours</option>
+            <option value="24" ${hours == 24 ? 'selected' : ''}>24 hours</option>
+            <option value="168" ${hours == 168 ? 'selected' : ''}>1 week</option>
+            <option value="999999">All time</option>
+          </select>
+          <span class="msg">Showing ${streams.length} of ${allStreams.length} streams</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Stream Name</th>
+                <th>Messages</th>
+                <th>Size</th>
+                <th>Last Message</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+      `;
+      
+      streams.forEach(stream => {
+        html += `
+          <tr>
+            <td><span class="stream-name">${stream.name}</span></td>
+            <td>${stream.messages}</td>
+            <td>${stream.size}</td>
+            <td>${stream.last_message}</td>
+            <td>${stream.created}</td>
+            <td>
+              <div class="tooltip">
+                <button class="btn btn-sm btn-secondary" onclick="showStreamDetails('${pcIp}', '${stream.name}')">
+                  📊 View
+                </button>
+                <span class="tooltiptext">
+                  <strong>${stream.name}</strong><br>
+                  Messages: ${stream.messages}<br>
+                  Size: ${stream.size}<br>
+                  Last Message: ${stream.last_message}<br>
+                  Created: ${stream.created}
+                  ${stream.description ? '<br>Description: ' + stream.description : ''}
+                </span>
+              </div>
+            </td>
+          </tr>
+        `;
+      });
+      
+      html += `
+            </tbody>
+          </table>
+        </div>
+      `;
+      
+      if (streams.length < allStreams.length) {
+        html += `
+          <div class="view-more-btn">
+            <button class="btn btn-secondary" onclick="fetchStreams('${pcIp}', 999999)">
+              View All ${allStreams.length} Streams
+            </button>
+          </div>
+        `;
+      }
+      
+      container.innerHTML = html;
+    }
+
+    function showStreamDetails(pcIp, streamName) {
+      const modal = document.getElementById('stream-modal');
+      const modalStreamName = document.getElementById('modal-stream-name');
+      const streamDetails = document.getElementById('stream-details');
+      
+      modalStreamName.textContent = streamName;
+      
+      const data = streamDataCache[pcIp];
+      if (!data) {
+        streamDetails.innerHTML = '<div class="msg error">No data available</div>';
+        modal.classList.add('show');
+        return;
+      }
+      
+      const stream = data.all_streams.find(s => s.name === streamName);
+      if (!stream) {
+        streamDetails.innerHTML = '<div class="msg error">Stream not found</div>';
+        modal.classList.add('show');
+        return;
+      }
+      
+      streamDetails.innerHTML = `
+        <div class="grid">
+          <div>
+            <label>Messages</label>
+            <div style="font-size: 1.5rem; font-weight: 600; color: var(--primary-blue);">${stream.messages}</div>
+          </div>
+          <div>
+            <label>Size</label>
+            <div style="font-size: 1.5rem; font-weight: 600; color: var(--success);">${stream.size}</div>
+          </div>
+          <div>
+            <label>Last Message</label>
+            <div style="font-size: 1.5rem; font-weight: 600; color: var(--text-primary);">${stream.last_message}</div>
+          </div>
+          <div>
+            <label>Created</label>
+            <div style="font-size: 1rem; color: var(--text-muted);">${stream.created}</div>
+          </div>
+        </div>
+        ${stream.description ? '<p><strong>Description:</strong> ' + stream.description + '</p>' : ''}
+        <p><strong>PC:</strong> ${pcIp}</p>
+        <p><strong>Pod:</strong> ${data.pod_name}</p>
+        <p><strong>Fetched:</strong> ${new Date(data.timestamp).toLocaleString()}</p>
+      `;
+      
+      modal.classList.add('show');
+    }
+
+    function closeStreamModal() {
+      document.getElementById('stream-modal').classList.remove('show');
+    }
+
+    async function deletePC(pcIp) {
+      if (!confirm(`Are you sure you want to delete PC ${pcIp}?`)) {
+        return;
+      }
+      
+      try {
+        const response = await fetch(`/api/nats/pc/${pcIp}`, {
+          method: 'DELETE'
+        });
+        
+        const result = await response.json();
+        
+        if (result.ok) {
+          loadPCs();
+        } else {
+          alert('Error: ' + result.error);
+        }
+      } catch (error) {
+        alert('Error: ' + error.message);
+      }
+    }
+
+    // Close modal when clicking outside
+    window.onclick = function(event) {
+      const modal = document.getElementById('stream-modal');
+      if (event.target == modal) {
+        closeStreamModal();
+      }
+    }
+    
+    // Service Restart Handler
+    async function handleRestartService() {
+      const restartBtn = document.querySelector('.btn-restart');
+      if (restartBtn.disabled) return;
+      
+      const confirmed = confirm('⚠️ This will restart the service and may interrupt running jobs.\n\nDo you want to continue?');
+      if (!confirmed) return;
+      
+      try {
+        restartBtn.disabled = true;
+        
+        const response = await fetch('/api/restart-service', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true })
+        });
+        
+        const data = await response.json();
+        
+        if (data.success) {
+          alert('✅ Service is restarting. Page will reload in 3 seconds...');
+          setTimeout(() => {
+            window.location.reload();
+          }, 3000);
+        } else {
+          alert('❌ Failed to restart service: ' + (data.message || 'Unknown error'));
+          restartBtn.disabled = false;
+        }
+      } catch (error) {
+        console.error('Error restarting service:', error);
+        alert('❌ Failed to communicate with server: ' + error.message);
+        restartBtn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>

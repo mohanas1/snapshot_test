@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -u
 #
 # ipfix_live.sh - Shell-based live traffic generator between VMs
 # 
@@ -9,6 +9,10 @@
 #   ./ipfix_live.sh --vm-ips "10.37.53.39,10.37.49.190" --duration 30
 #   ./ipfix_live.sh --vm-ips "10.37.53.39,10.37.49.190" --proto tcp --ports "80,443" --mode unique_vms
 #
+
+# Debug mode - DISABLED (issue fixed)
+# export PS4='+(${BASH_SOURCE}:${LINENO}): ${FUNCNAME[0]:+${FUNCNAME[0]}(): }'
+# set -x  # Uncomment to debug execution
 
 set -euo pipefail
 
@@ -64,28 +68,28 @@ log() {
     local timestamp
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     echo -e "${BLUE}[$timestamp]${NC} $*"
-    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] $*" >> "$LOG_FILE"
+    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] $*" >> "$LOG_FILE" || true
 }
 
 log_success() {
     local timestamp
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     echo -e "${GREEN}[$timestamp] ✓${NC} $*"
-    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ✓ $*" >> "$LOG_FILE"
+    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ✓ $*" >> "$LOG_FILE" || true
 }
 
 log_error() {
     local timestamp
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     echo -e "${RED}[$timestamp] ✗${NC} $*" >&2
-    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ✗ $*" >> "$LOG_FILE"
+    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ✗ $*" >> "$LOG_FILE" || true
 }
 
 log_warn() {
     local timestamp
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     echo -e "${YELLOW}[$timestamp] ⚠${NC} $*"
-    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ⚠ $*" >> "$LOG_FILE"
+    [[ -n "$LOG_FILE" ]] && echo "[$timestamp] ⚠ $*" >> "$LOG_FILE" || true
 }
 
 # ============================================================================
@@ -265,6 +269,7 @@ log "  Rate limit: $([[ $RATE_LIMIT -eq 0 ]] && echo "unlimited" || echo "$RATE_
 log "  Keep-alive: $KEEP_ALIVE"
 [[ "$KEEP_ALIVE" == "true" ]] && log "  Keep-alive interval: ${KEEPALIVE_INTERVAL}s"
 [[ $LOOP_COUNT -gt 1 ]] && log "  Loop count: $LOOP_COUNT (${LOOP_INTERVAL}s interval)"
+log "  VM Username: $VM_USERNAME"
 echo
 
 # ============================================================================
@@ -295,10 +300,25 @@ ssh_exec() {
 # Check VM connectivity
 check_vm() {
     local vm_ip="$1"
+    echo "DEBUG: check_vm() entered for $vm_ip" >&2
     
-    if ! ssh_exec "$vm_ip" "$VM_USERNAME" "$VM_PASSWORD" "echo 'OK'" 5 &>/dev/null; then
+    # Quick ping check first (1 second timeout)
+    echo "DEBUG: Starting ping test for $vm_ip" >&2
+    if ! timeout 2 ping -c 1 -W 1 "$vm_ip" &>/dev/null; then
+        echo "DEBUG: Ping failed for $vm_ip" >&2
+        [[ "$VERBOSE" == "true" ]] && log_warn "VM $vm_ip: not pingable"
         return 1
     fi
+    echo "DEBUG: Ping succeeded for $vm_ip" >&2
+    
+    # Then try SSH with short timeout (3 seconds)
+    echo "DEBUG: Starting SSH test for $vm_ip as $VM_USERNAME" >&2
+    if ! ssh_exec "$vm_ip" "$VM_USERNAME" "$VM_PASSWORD" "echo 'OK'" 3 &>/dev/null; then
+        echo "DEBUG: SSH failed for $vm_ip" >&2
+        [[ "$VERBOSE" == "true" ]] && log_warn "VM $vm_ip: SSH failed"
+        return 1
+    fi
+    echo "DEBUG: SSH succeeded for $vm_ip" >&2
     return 0
 }
 
@@ -535,18 +555,31 @@ main() {
     start_time=$(date +%s)
     
     # Pre-flight checks
+    log "Checking if sshpass is installed..."
     check_sshpass
+    log_success "sshpass found"
     
-    log "Pre-flight: Checking VM connectivity..."
+    echo
+    log "Pre-flight: Checking VM connectivity (${#VM_IP_ARRAY[@]} VMs)..."
+    log "This may take a few seconds per VM..."
+    echo
+    
     local reachable_vms=()
+    local vm_num=0
+    
     for vm_ip in "${VM_IP_ARRAY[@]}"; do
+        vm_num=$((vm_num + 1))
+        
+        log "[$vm_num/${#VM_IP_ARRAY[@]}] Testing VM $vm_ip..."
+        
         if check_vm "$vm_ip"; then
-            log_success "VM $vm_ip: reachable"
+            log_success "VM $vm_ip: reachable ✓"
             reachable_vms+=("$vm_ip")
         else
-            log_warn "VM $vm_ip: unreachable, skipping"
+            log_warn "VM $vm_ip: unreachable, skipping ✗"
         fi
     done
+    echo
     
     if [[ ${#reachable_vms[@]} -lt 2 ]]; then
         log_error "Need at least 2 reachable VMs, found ${#reachable_vms[@]}"
@@ -604,8 +637,8 @@ main() {
             fi
         ) &
         
-        ((active++))
-        ((completed++))
+        active=$((active + 1))
+        completed=$((completed + 1))
         
         # Progress
         if [[ $((completed % 10)) -eq 0 ]]; then
@@ -646,8 +679,8 @@ main() {
                 done
                 
                 execute_flow "$src_ip" "$dst_ip" "$proto" "$port" "$DURATION" &
-                ((active++))
-                ((completed++))
+                active=$((active + 1))
+                completed=$((completed + 1))
             done
             
             wait

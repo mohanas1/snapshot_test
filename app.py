@@ -59,6 +59,9 @@ OPS_LOG_DIR = LOG_DIR / "ops"
 for _d in (RUN_LOG_DIR, CG_LIVE_LOG_DIR, FETCH_LOG_DIR, POWER_LOG_DIR, OPS_LOG_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
+# Global variable to store uploaded microservice files list (for UI display)
+uploaded_microservice_files = ""
+
 # Log collection jobs history
 LOG_JOBS_HISTORY_FILE = PROJECT_DIR / "data" / "log_jobs_history.jsonl"
 LOG_JOBS_HISTORY_FILE.parent.mkdir(exist_ok=True)
@@ -66,6 +69,13 @@ LOG_JOBS_HISTORY_FILE.parent.mkdir(exist_ok=True)
 # IPFIX traffic jobs history
 IPFIX_JOBS_HISTORY_FILE = PROJECT_DIR / "data" / "ipfix_jobs_history.jsonl"
 IPFIX_JOBS_HISTORY_FILE.parent.mkdir(exist_ok=True)
+
+# NATS Stream monitoring
+NATS_STREAM_DATA_DIR = PROJECT_DIR / "data" / "nats_streams"
+NATS_STREAM_DATA_DIR.mkdir(parents=True, exist_ok=True)
+NATS_PC_CONFIG_FILE = NATS_STREAM_DATA_DIR / "pc_configs.json"
+KUBECONFIG_DIR = PROJECT_DIR / "kubeconfigs"
+KUBECONFIG_DIR.mkdir(exist_ok=True)
 
 # Setup SEPARATE log files for each operation type
 LOG_FILES = {
@@ -1732,15 +1742,12 @@ def _cg_monitor_parse_summary_counts(log_text: str) -> dict[str, Any]:
 
 
 def _cg_monitor_kubeconfig_for_pc(pc_ip: str, pc_user: str = "", pc_password: str = "") -> Path | None:
-    candidates = [
-        PROJECT_DIR / "kubeconfigs" / f"{pc_ip}_kubeconfig",
-        Path.home() / "kube" / "ss_kube",
-        Path.home() / "kube" / "si_kube",
-        Path.home() / ".kube" / "nc_kubeconfig",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
+    """Get kubeconfig path for PC, auto-fetching if not present."""
+    kubeconfig_dir = PROJECT_DIR / "kubeconfigs"
+    kubeconfig_path = kubeconfig_dir / f"{pc_ip}_kubeconfig"
+    
+    if kubeconfig_path.exists():
+        return kubeconfig_path
 
     # Global fallback: fetch kubeconfig from PC via mspctl and cache project-local.
     user = (pc_user or CURATOR_PC_SSH_USER or "").strip()
@@ -6820,6 +6827,7 @@ def api_fetch_fluentd_logs():
     data = request.get_json()
     pc_ip = data.get("pc_ip", "").strip()
     bug_folder = data.get("bug_folder", "").strip()
+    pc_user = data.get("pc_user", "nutanix").strip()
     pc_password = str(data.get("pc_password", "") or "").strip()
     filer_password = data.get("filer_password", "nutanix/4u").strip()
     if not filer_password:
@@ -7048,17 +7056,56 @@ def api_fetch_fluentd_logs():
             )
             return False
 
-        kubeconfig_candidates = [
-            Path.home() / "kube" / "ss_kube",
-            Path.home() / "kube" / "si_kube",
-        ]
-        kubeconfig_path = next((p for p in kubeconfig_candidates if p.exists()), None)
-        if kubeconfig_path is None:
-            send_log(
-                "No valid kubeconfig found for live collection (checked ~/kube/ss_kube and ~/kube/si_kube)",
-                "ERROR",
-            )
-            return False
+        # Check/create kubeconfig in project directory
+        kubeconfig_dir = PROJECT_DIR / "kubeconfigs"
+        kubeconfig_path = kubeconfig_dir / f"{pc_ip}_kubeconfig"
+        
+        if not kubeconfig_path.exists():
+            send_log(f"Kubeconfig not found at {kubeconfig_path}, fetching from PC...", "INFO")
+            kubeconfig_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Fetch kubeconfig from PC
+            fetch_cmd = [
+                "sshpass", "-p", pc_password,
+                "ssh",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "LogLevel=ERROR",
+                "-o", "ConnectTimeout=10",
+                f"{pc_user}@{pc_ip}",
+                "/usr/local/nutanix/cluster/bin/mspctl cls kubeconfig nc"
+            ]
+            
+            try:
+                send_log(f"Fetching via SSH: {pc_user}@{pc_ip}", "INFO")
+                result = subprocess.run(
+                    fetch_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    kubeconfig_path.write_text(result.stdout)
+                    send_log(f"✓ Kubeconfig fetched and saved to {kubeconfig_path}", "SUCCESS")
+                else:
+                    stderr_msg = (result.stderr or "").strip()
+                    stdout_msg = (result.stdout or "").strip()
+                    send_log(f"Failed to fetch kubeconfig (exit code: {result.returncode})", "ERROR")
+                    if stderr_msg:
+                        send_log(f"  stderr: {stderr_msg[:500]}", "ERROR")
+                    if stdout_msg:
+                        send_log(f"  stdout: {stdout_msg[:500]}", "ERROR")
+                    return False
+            except subprocess.TimeoutExpired:
+                send_log("Timeout while fetching kubeconfig from PC (60s)", "ERROR")
+                return False
+            except FileNotFoundError as e:
+                send_log(f"Command not found - is sshpass installed?: {e}", "ERROR")
+                return False
+            except Exception as e:
+                send_log(f"Error fetching kubeconfig: {type(e).__name__}: {e}", "ERROR")
+                APP_LOGGER.exception("Kubeconfig fetch exception")
+                return False
 
         duration_seconds = int(microservice_live_duration_minutes) * 60
         live_cmd = [
@@ -7186,12 +7233,51 @@ def api_fetch_fluentd_logs():
     def run_logbay_live_collection() -> bool:
         """Stream selected logbay-tag logs live from PC for a fixed duration."""
         def _resolve_live_kubeconfig() -> Path | None:
-            candidates = [
-                PROJECT_DIR / "kubeconfigs" / f"{pc_ip}_kubeconfig",
-                Path.home() / "kube" / "ss_kube",
-                Path.home() / "kube" / "si_kube",
+            """Get kubeconfig path, auto-fetching from PC if not present."""
+            kubeconfig_dir = PROJECT_DIR / "kubeconfigs"
+            kubeconfig_path = kubeconfig_dir / f"{pc_ip}_kubeconfig"
+            
+            if kubeconfig_path.exists():
+                return kubeconfig_path
+            
+            # Auto-fetch from PC if missing
+            send_log(f"Kubeconfig not found at {kubeconfig_path}, fetching from PC...", "INFO")
+            kubeconfig_dir.mkdir(parents=True, exist_ok=True)
+            
+            fetch_cmd = [
+                "sshpass", "-p", pc_password,
+                "ssh",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "LogLevel=ERROR",
+                "-o", "ConnectTimeout=10",
+                f"{pc_user}@{pc_ip}",
+                "/usr/local/nutanix/cluster/bin/mspctl cls kubeconfig nc"
             ]
-            return next((p for p in candidates if p.exists()), None)
+            
+            try:
+                result = subprocess.run(
+                    fetch_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    kubeconfig_path.write_text(result.stdout)
+                    send_log(f"✓ Kubeconfig fetched and saved to {kubeconfig_path}", "SUCCESS")
+                    return kubeconfig_path
+                else:
+                    send_log(
+                        f"Failed to fetch kubeconfig from PC: {result.stderr or result.stdout}",
+                        "ERROR"
+                    )
+                    return None
+            except subprocess.TimeoutExpired:
+                send_log("Timeout while fetching kubeconfig from PC", "ERROR")
+                return None
+            except Exception as e:
+                send_log(f"Error fetching kubeconfig: {e}", "ERROR")
+                return None
 
         # Map logbay tags to live sources:
         # - pc_file: tail file via SSH on PC
@@ -7462,15 +7548,48 @@ def api_fetch_fluentd_logs():
             send_log("No fluentd namespaces selected for live collection", "ERROR")
             return False
 
-        kubeconfig_candidates = [
-            PROJECT_DIR / "kubeconfigs" / f"{pc_ip}_kubeconfig",
-            Path.home() / "kube" / "ss_kube",
-            Path.home() / "kube" / "si_kube",
-        ]
-        kubeconfig_path = next((p for p in kubeconfig_candidates if p.exists()), None)
-        if kubeconfig_path is None:
-            send_log("No kubeconfig found for fluentd live collection", "ERROR")
-            return False
+        # Check/create kubeconfig in project directory
+        kubeconfig_dir = PROJECT_DIR / "kubeconfigs"
+        kubeconfig_path = kubeconfig_dir / f"{pc_ip}_kubeconfig"
+        
+        if not kubeconfig_path.exists():
+            send_log(f"Kubeconfig not found at {kubeconfig_path}, fetching from PC...", "INFO")
+            kubeconfig_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Fetch kubeconfig from PC
+            fetch_cmd = [
+                "sshpass", "-p", pc_password,
+                "ssh",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "LogLevel=ERROR",
+                "-o", "ConnectTimeout=10",
+                f"{pc_user}@{pc_ip}",
+                "/usr/local/nutanix/cluster/bin/mspctl cls kubeconfig nc"
+            ]
+            
+            try:
+                result = subprocess.run(
+                    fetch_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    kubeconfig_path.write_text(result.stdout)
+                    send_log(f"✓ Kubeconfig fetched and saved to {kubeconfig_path}", "SUCCESS")
+                else:
+                    send_log(
+                        f"Failed to fetch kubeconfig from PC: {result.stderr or result.stdout}",
+                        "ERROR"
+                    )
+                    return False
+            except subprocess.TimeoutExpired:
+                send_log("Timeout while fetching kubeconfig from PC", "ERROR")
+                return False
+            except Exception as e:
+                send_log(f"Error fetching kubeconfig: {e}", "ERROR")
+                return False
 
         fluentd_namespace = "ntnx-system"
         fluentd_base_dir = "/fluentd/data/logs"
@@ -7951,6 +8070,9 @@ def api_fetch_fluentd_logs():
     
     def run_microservice_collection():
         """Collect selected microservice logs (*.log*) by dynamic pod discovery."""
+        global uploaded_microservice_files
+        uploaded_microservice_files = ""  # Reset at start of new collection
+        
         pc_kube_prefix = (
             'KUBE_ARG=""; '
             'for kc in "nc_kubecconfig" "/home/nutanix/nc_kubecconfig" "$HOME/kube/ss_kube" "$HOME/kube/si_kube"; do '
@@ -8025,11 +8147,12 @@ def api_fetch_fluentd_logs():
             )
             send_log(f"SUBSTEP_UPDATE: {micro_substep_id} Discovering pod", "INFO")
 
+            # Discover ALL pods matching the prefix (all replicas)
             discover_cmd = (
                 f"{pc_kube_prefix}"
                 f"kubectl $KUBE_ARG get pods -n {namespace} "
                 "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' "
-                f"| grep '^{pod_prefix}' | head -n 1"
+                f"| grep '^{pod_prefix}'"
             )
             discover_ssh = [
                 "sshpass", "-p", pc_password,
@@ -8039,9 +8162,9 @@ def api_fetch_fluentd_logs():
                 discover_cmd,
             ]
             pod_result = subprocess.run(discover_ssh, capture_output=True, text=True, timeout=40)
-            pod_name = (pod_result.stdout or "").strip().splitlines()
-            pod_name = pod_name[0].strip() if pod_name else ""
-            if pod_result.returncode != 0 or not pod_name:
+            pod_names = [line.strip() for line in (pod_result.stdout or "").strip().splitlines() if line.strip()]
+            
+            if pod_result.returncode != 0 or not pod_names:
                 err_blob = ((pod_result.stdout or "") + " " + (pod_result.stderr or "")).strip()
                 if "NO_VALID_KUBECONFIG" in err_blob:
                     send_log(
@@ -8049,7 +8172,7 @@ def api_fetch_fluentd_logs():
                         "ERROR",
                     )
                 send_log(
-                    f"❌ Could not discover pod for {service}. stderr: {(pod_result.stderr or '').strip()[:240]}",
+                    f"❌ Could not discover pods for {service}. stderr: {(pod_result.stderr or '').strip()[:240]}",
                     "ERROR",
                 )
                 send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
@@ -8057,161 +8180,178 @@ def api_fetch_fluentd_logs():
                 shutil.rmtree(server_temp_dir, ignore_errors=True)
                 continue
 
-            send_log(f"Using pod: {pod_name}", "INFO")
+            send_log(f"Discovered {len(pod_names)} pod(s): {', '.join(pod_names)}", "INFO")
+            
+            # Process each pod replica
+            pod_success_count = 0
+            for pod_idx, pod_name in enumerate(pod_names, 1):
+                if abort_event.is_set():
+                    send_log("⚠️  Microservice collection aborted", "WARNING")
+                    break
+                    
+                send_log(f"Processing pod {pod_idx}/{len(pod_names)}: {pod_name}", "INFO")
 
-            # 1) Build tar.gz in pod with only *.log* files.
-            make_tar_cmd = (
-                f"{pc_kube_prefix}"
-                f"kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c "
-                f"'set -e; "
-                f"if ! find \"{log_dir}\" -maxdepth 1 -type f -name \"*.log*\" -print -quit | grep -q .; then "
-                f"echo \"NO_LOG_FILES\"; exit 44; fi; "
-                f"find \"{log_dir}\" -maxdepth 1 -type f -name \"*.log*\" -print0 | "
-                f"tar --null -T - -czf \"{pod_archive_path}\"'"
-            )
-            make_tar_ssh = [
-                "sshpass", "-p", pc_password,
-                "ssh", "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
-                f"nutanix@{pc_ip}",
-                make_tar_cmd,
-            ]
-            make_tar_result = subprocess.run(make_tar_ssh, capture_output=True, text=True, timeout=120)
-            if make_tar_result.returncode != 0:
-                out = (make_tar_result.stdout or "") + " " + (make_tar_result.stderr or "")
-                if "NO_LOG_FILES" in out:
-                    send_log(f"⚠️  No *.log* files found for {service} in {log_dir}", "WARNING")
-                else:
+                # Update archive names to include pod name (to avoid conflicts between replicas)
+                pod_specific_archive = f"{service}_{pod_name}_logs_{ts}.tar.gz"
+                pod_archive_path_specific = f"/tmp/{pod_specific_archive}"
+                pc_archive_path_specific = f"/tmp/{pc_ip}_{pod_specific_archive}"
+                server_archive_path_specific = server_temp_dir / pod_specific_archive
+
+                # 1) Build tar.gz in pod with only *.log* files.
+                # Note: tar exit codes: 0=success, 1=file changed during read (non-fatal), 2+=fatal error
+                make_tar_cmd = (
+                    f"{pc_kube_prefix}"
+                    f"kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c "
+                    f"'if ! find \"{log_dir}\" -maxdepth 1 -type f -name \"*.log*\" -print -quit | grep -q .; then "
+                    f"echo \"NO_LOG_FILES\"; exit 44; fi; "
+                    f"find \"{log_dir}\" -maxdepth 1 -type f -name \"*.log*\" -print0 | "
+                    f"tar --null -T - -czf \"{pod_archive_path_specific}\"; "
+                    f"TAR_EXIT=$?; "
+                    f"if [ $TAR_EXIT -eq 0 ] || [ $TAR_EXIT -eq 1 ]; then exit 0; else exit $TAR_EXIT; fi'"
+                )
+                make_tar_ssh = [
+                    "sshpass", "-p", pc_password,
+                    "ssh", "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    f"nutanix@{pc_ip}",
+                    make_tar_cmd,
+                ]
+                make_tar_result = subprocess.run(make_tar_ssh, capture_output=True, text=True, timeout=120)
+                if make_tar_result.returncode != 0:
+                    out = (make_tar_result.stdout or "") + " " + (make_tar_result.stderr or "")
+                    if "NO_LOG_FILES" in out:
+                        send_log(f"⚠️  No *.log* files found in {pod_name}", "WARNING")
+                    else:
+                        send_log(
+                            f"❌ Failed to create archive in {pod_name}: {out.strip()[:300]}",
+                            "ERROR",
+                        )
+                    continue
+                
+                # Log if there were warnings (exit 1)
+                out_text = (make_tar_result.stdout or "") + " " + (make_tar_result.stderr or "")
+                if "file changed" in out_text.lower() or "file removed" in out_text.lower():
+                    send_log(f"ℹ️  Archive created for {pod_name} (some files were modified during archiving - normal for active logs)", "INFO")
+
+                # 2) Copy archive from pod to PC.
+                pod_to_pc_cmd = (
+                    f"{pc_kube_prefix}"
+                    f"kubectl $KUBE_ARG cp -n {namespace} "
+                    f"{pod_name}:{pod_archive_path_specific} {pc_archive_path_specific}"
+                )
+                pod_to_pc_ssh = [
+                    "sshpass", "-p", pc_password,
+                    "ssh", "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    f"nutanix@{pc_ip}",
+                    pod_to_pc_cmd,
+                ]
+                pod_to_pc_result = subprocess.run(pod_to_pc_ssh, capture_output=True, text=True, timeout=120)
+                if pod_to_pc_result.returncode != 0:
                     send_log(
-                        f"❌ Failed to create archive in pod for {service}: {out.strip()[:300]}",
+                        f"❌ Failed to copy archive from {pod_name}: "
+                        f"{((pod_to_pc_result.stderr or pod_to_pc_result.stdout) or '').strip()[:300]}",
                         "ERROR",
                     )
-                send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
-                fail_count += 1
-                shutil.rmtree(server_temp_dir, ignore_errors=True)
-                continue
+                    # Best-effort cleanup in pod
+                    subprocess.run(
+                        [
+                            "sshpass", "-p", pc_password,
+                            "ssh", "-o", "StrictHostKeyChecking=no",
+                            "-o", "UserKnownHostsFile=/dev/null",
+                            f"nutanix@{pc_ip}",
+                            f"{pc_kube_prefix}kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c 'rm -f \"{pod_archive_path_specific}\"'",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    continue
 
-            # 2) Copy archive from pod to PC.
-            pod_to_pc_cmd = (
-                f"{pc_kube_prefix}"
-                f"kubectl $KUBE_ARG cp -n {namespace} "
-                f"{pod_name}:{pod_archive_path} {pc_archive_path}"
-            )
-            pod_to_pc_ssh = [
-                "sshpass", "-p", pc_password,
-                "ssh", "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
-                f"nutanix@{pc_ip}",
-                pod_to_pc_cmd,
-            ]
-            pod_to_pc_result = subprocess.run(pod_to_pc_ssh, capture_output=True, text=True, timeout=120)
-            if pod_to_pc_result.returncode != 0:
-                send_log(
-                    f"❌ Failed to copy archive from pod for {service}: "
-                    f"{((pod_to_pc_result.stderr or pod_to_pc_result.stdout) or '').strip()[:300]}",
-                    "ERROR",
-                )
-                # Best-effort cleanup in pod
+                # 3) Remove pod archive (best effort).
                 subprocess.run(
                     [
                         "sshpass", "-p", pc_password,
                         "ssh", "-o", "StrictHostKeyChecking=no",
                         "-o", "UserKnownHostsFile=/dev/null",
                         f"nutanix@{pc_ip}",
-                        f"{pc_kube_prefix}kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c 'rm -f \"{pod_archive_path}\"'",
+                        f"{pc_kube_prefix}kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c 'rm -f \"{pod_archive_path_specific}\"'",
                     ],
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
-                send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
-                fail_count += 1
-                shutil.rmtree(server_temp_dir, ignore_errors=True)
-                continue
 
-            # 3) Remove pod archive (best effort).
-            subprocess.run(
-                [
+                # 4) Copy archive from PC to local server.
+                scp_cmd = [
                     "sshpass", "-p", pc_password,
-                    "ssh", "-o", "StrictHostKeyChecking=no",
-                    "-o", "UserKnownHostsFile=/dev/null",
-                    f"nutanix@{pc_ip}",
-                    f"{pc_kube_prefix}kubectl $KUBE_ARG exec -n {namespace} {pod_name} -- sh -c 'rm -f \"{pod_archive_path}\"'",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+                    "scp", "-o", "StrictHostKeyChecking=no",
+                    f"nutanix@{pc_ip}:{pc_archive_path_specific}",
+                    str(server_archive_path_specific),
+                ]
+                scp_result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=120)
+                if scp_result.returncode != 0:
+                    send_log(
+                        f"❌ Failed to copy archive from PC for {pod_name}: "
+                        f"{((scp_result.stderr or scp_result.stdout) or '').strip()[:300]}",
+                        "ERROR",
+                    )
+                    # Best-effort cleanup on PC
+                    subprocess.run(
+                        [
+                            "sshpass", "-p", pc_password,
+                            "ssh", "-o", "StrictHostKeyChecking=no",
+                            "-o", "UserKnownHostsFile=/dev/null",
+                            f"nutanix@{pc_ip}",
+                            f"rm -f {pc_archive_path_specific}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    continue
 
-            # 4) Copy archive from PC to local server.
-            scp_cmd = [
-                "sshpass", "-p", pc_password,
-                "scp", "-o", "StrictHostKeyChecking=no",
-                f"nutanix@{pc_ip}:{pc_archive_path}",
-                str(server_archive_path),
-            ]
-            scp_result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=120)
-            if scp_result.returncode != 0:
-                send_log(
-                    f"❌ Failed to copy archive from PC for {service}: "
-                    f"{((scp_result.stderr or scp_result.stdout) or '').strip()[:300]}",
-                    "ERROR",
-                )
-                # Best-effort cleanup on PC
+                # 5) Remove temporary archive on PC.
                 subprocess.run(
                     [
                         "sshpass", "-p", pc_password,
                         "ssh", "-o", "StrictHostKeyChecking=no",
                         "-o", "UserKnownHostsFile=/dev/null",
                         f"nutanix@{pc_ip}",
-                        f"rm -f {pc_archive_path}",
+                        f"rm -f {pc_archive_path_specific}",
                     ],
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
-                send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
+
+                # 6) Upload to filer.
+                filer_target = f"{filer_base_path}/{bug_folder}/microservice_logs"
+                if not upload_path_to_filer(
+                    server_archive_path_specific,
+                    filer_target,
+                    label=f"Microservice {service} - {pod_name}",
+                    is_directory=False,
+                    retries=3,
+                    mkdir_timeout=30,
+                    upload_timeout=300,
+                ):
+                    continue
+
+                size_mb = (server_archive_path_specific.stat().st_size / (1024 * 1024)) if server_archive_path_specific.exists() else 0.0
+                send_log(
+                    f"✅ Pod logs uploaded: {pod_specific_archive} ({size_mb:.2f} MB)",
+                    "SUCCESS",
+                )
+                pod_success_count += 1
+            
+            # End of pod loop - update counters
+            if pod_success_count > 0:
+                ok_count += 1
+                send_log(f"SUBSTEP_UPDATE: {micro_substep_id} Collected from {pod_success_count}/{len(pod_names)} pod(s)", "INFO")
+            else:
                 fail_count += 1
-                shutil.rmtree(server_temp_dir, ignore_errors=True)
-                continue
-
-            # 5) Remove temporary archive on PC.
-            subprocess.run(
-                [
-                    "sshpass", "-p", pc_password,
-                    "ssh", "-o", "StrictHostKeyChecking=no",
-                    "-o", "UserKnownHostsFile=/dev/null",
-                    f"nutanix@{pc_ip}",
-                    f"rm -f {pc_archive_path}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-            # 6) Upload to filer.
-            filer_target = f"{filer_base_path}/{bug_folder}/microservice_logs"
-            if not upload_path_to_filer(
-                server_archive_path,
-                filer_target,
-                label=f"Microservice {service}",
-                is_directory=False,
-                retries=3,
-                mkdir_timeout=30,
-                upload_timeout=300,
-            ):
-                send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
-                fail_count += 1
-                shutil.rmtree(server_temp_dir, ignore_errors=True)
-                continue
-
-            size_mb = (server_archive_path.stat().st_size / (1024 * 1024)) if server_archive_path.exists() else 0.0
-            send_log(f"SUBSTEP_UPDATE: {micro_substep_id} Upload complete", "INFO")
-            send_log(
-                f"✅ Microservice logs uploaded: {server_archive_path.name} ({size_mb:.2f} MB)",
-                "SUCCESS",
-            )
-            ok_count += 1
+            
             shutil.rmtree(server_temp_dir, ignore_errors=True)
             send_log(f"SUBSTEP_COMPLETE: {micro_substep_id}", "INFO")
 
@@ -8219,6 +8359,38 @@ def api_fetch_fluentd_logs():
             f"Microservice collection summary: success={ok_count}, failed={fail_count}",
             "INFO" if fail_count == 0 else "WARNING",
         )
+        
+        # List uploaded files from filer
+        if ok_count > 0:
+            send_log("", "INFO")
+            send_log("=" * 80, "INFO")
+            send_log("Uploaded Microservice Log Files:", "INFO")
+            send_log("=" * 80, "INFO")
+            try:
+                filer_microservice_path = f"{filer_base_path}/{bug_folder}/microservice_logs"
+                list_cmd = f"ls -lh {filer_microservice_path}/*.tar.gz 2>/dev/null || echo 'NO_FILES'"
+                list_ssh = [
+                    "sshpass", "-p", filer_password,
+                    "ssh", "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    f"{filer_user}@{filer_ip}",
+                    list_cmd,
+                ]
+                list_result = subprocess.run(list_ssh, capture_output=True, text=True, timeout=30)
+                if list_result.returncode == 0 and "NO_FILES" not in list_result.stdout:
+                    files_output = list_result.stdout.strip()
+                    send_log("Files on filer:", "INFO")
+                    for line in files_output.splitlines():
+                        if line.strip() and not line.startswith("total"):
+                            send_log(f"  {line}", "INFO")
+                    
+                    # Also save to global for UI display (already declared at function start)
+                    uploaded_microservice_files = files_output
+                else:
+                    send_log("Could not retrieve file list from filer", "WARNING")
+            except Exception as e:
+                send_log(f"Error listing files: {str(e)}", "WARNING")
+            send_log("=" * 80, "INFO")
 
     def run_logbay_collection():
         """Run logbay collection on PC for selected services."""
@@ -8828,6 +9000,44 @@ def api_abort_log_fetch():
                 app.logger.warning(f"Error terminating process: {e}")
     
     return jsonify({"success": True, "message": "Abort signal sent"})
+
+
+@app.route("/api/get_uploaded_files", methods=["GET"])
+def api_get_uploaded_files():
+    """Get the list of uploaded microservice log files."""
+    global uploaded_microservice_files
+    
+    if not uploaded_microservice_files:
+        return jsonify({
+            "success": False,
+            "files": [],
+            "message": "No files uploaded yet or list not available"
+        })
+    
+    # Parse the ls -lh output into structured data
+    files = []
+    for line in uploaded_microservice_files.splitlines():
+        line = line.strip()
+        if not line or line.startswith("total"):
+            continue
+        
+        # Parse ls -lh output: permissions user group size month day time filename
+        parts = line.split()
+        if len(parts) >= 9:
+            files.append({
+                "permissions": parts[0],
+                "size": parts[4],
+                "month": parts[5],
+                "day": parts[6],
+                "time": parts[7],
+                "filename": parts[8]
+            })
+    
+    return jsonify({
+        "success": True,
+        "files": files,
+        "raw_output": uploaded_microservice_files
+    })
 
 
 @app.route("/api/start_power_ops", methods=["POST"])
@@ -11604,6 +11814,639 @@ def api_sc_pipeline_parse():
         return jsonify(payload)
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+################################################################################
+# NATS Stream Monitoring Routes
+################################################################################
+
+def _load_nats_pc_configs():
+    """Load PC configurations from JSON file."""
+    if not NATS_PC_CONFIG_FILE.exists():
+        return []
+    try:
+        with open(NATS_PC_CONFIG_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+def _save_nats_pc_configs(configs):
+    """Save PC configurations to JSON file."""
+    with open(NATS_PC_CONFIG_FILE, "w") as f:
+        json.dump(configs, f, indent=2)
+
+def _get_kubeconfig_path(pc_ip):
+    """Get the kubeconfig file path for a PC."""
+    return KUBECONFIG_DIR / f"{pc_ip}_kubeconfig"
+
+def _create_kubeconfig(pc_ip, username, password):
+    """Create kubeconfig file for a PC if it doesn't exist."""
+    kubeconfig_path = _get_kubeconfig_path(pc_ip)
+    
+    if kubeconfig_path.exists():
+        return True, "Kubeconfig already exists"
+    
+    try:
+        # Create kubeconfig using kubectl
+        cmd = [
+            "kubectl", "config", "set-cluster", f"pc-{pc_ip}",
+            f"--server=https://{pc_ip}:9440",
+            "--insecure-skip-tls-verify=true",
+            f"--kubeconfig={kubeconfig_path}"
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        
+        cmd = [
+            "kubectl", "config", "set-credentials", f"{username}@{pc_ip}",
+            f"--username={username}",
+            f"--password={password}",
+            f"--kubeconfig={kubeconfig_path}"
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        
+        cmd = [
+            "kubectl", "config", "set-context", f"pc-{pc_ip}",
+            f"--cluster=pc-{pc_ip}",
+            f"--user={username}@{pc_ip}",
+            f"--kubeconfig={kubeconfig_path}"
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        
+        cmd = [
+            "kubectl", "config", "use-context", f"pc-{pc_ip}",
+            f"--kubeconfig={kubeconfig_path}"
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        
+        return True, "Kubeconfig created successfully"
+    except subprocess.CalledProcessError as e:
+        return False, f"Failed to create kubeconfig: {e.stderr}"
+    except Exception as e:
+        return False, f"Error creating kubeconfig: {str(e)}"
+
+def _ensure_nats_box_pod(pc_ip):
+    """Ensure cpaas-nats-box pod exists and is running."""
+    kubeconfig_path = _get_kubeconfig_path(pc_ip)
+    if not kubeconfig_path.exists():
+        return False, "Kubeconfig not found", None
+    
+    NS = "ntnx-ncm-datastore"
+    
+    try:
+        # Check if deployment exists
+        cmd = ["kubectl", "get", "deploy", "cpaas-nats-box", "-n", NS, 
+               f"--kubeconfig={kubeconfig_path}"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        
+        if result.returncode != 0:
+            # Deployment not found - provide detailed diagnostics
+            error_parts = ["cpaas-nats-box deployment not found in namespace ntnx-ncm-datastore"]
+            
+            # Check if namespace exists
+            cmd_ns = ["kubectl", "get", "namespace", NS, f"--kubeconfig={kubeconfig_path}"]
+            ns_result = subprocess.run(cmd_ns, capture_output=True, text=True, timeout=10)
+            if ns_result.returncode != 0:
+                error_parts.append(f"Namespace '{NS}' does not exist on this cluster")
+            
+            # Try to list all deployments in the namespace
+            try:
+                cmd_list = ["kubectl", "get", "deploy", "-n", NS, "-o", "name", 
+                           f"--kubeconfig={kubeconfig_path}"]
+                list_result = subprocess.run(cmd_list, capture_output=True, text=True, timeout=10)
+                if list_result.returncode == 0 and list_result.stdout.strip():
+                    deployments = [d.replace("deployment.apps/", "") for d in list_result.stdout.strip().split('\n')]
+                    error_parts.append(f"Available deployments: {', '.join(deployments[:10])}")
+                elif list_result.returncode == 0:
+                    error_parts.append("No deployments found in namespace")
+            except:
+                pass
+            
+            # Check if any NATS-related pods exist directly
+            try:
+                cmd_pods = ["kubectl", "get", "pods", "-n", NS, 
+                           f"--kubeconfig={kubeconfig_path}", "-o", "name"]
+                pods_result = subprocess.run(cmd_pods, capture_output=True, text=True, timeout=10)
+                if pods_result.returncode == 0 and "nats" in pods_result.stdout.lower():
+                    nats_pods = [p for p in pods_result.stdout.split('\n') if 'nats' in p.lower()]
+                    if nats_pods:
+                        error_parts.append(f"Found NATS-related pods: {', '.join(nats_pods[:5])}")
+            except:
+                pass
+            
+            return False, " | ".join(error_parts), None
+        
+        # Scale to 1 replica
+        cmd = ["kubectl", "scale", "deployment/cpaas-nats-box", "-n", NS, 
+               "--replicas=1", f"--kubeconfig={kubeconfig_path}"]
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        
+        # Wait for rollout
+        cmd = ["kubectl", "rollout", "status", "deployment/cpaas-nats-box", "-n", NS,
+               f"--kubeconfig={kubeconfig_path}", "--timeout=60s"]
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=90)
+        
+        # Get pod name
+        cmd = ["kubectl", "get", "pods", "-n", NS, "-l", "app=cpaas-nats-box",
+               "-o", "jsonpath={.items[0].metadata.name}", f"--kubeconfig={kubeconfig_path}"]
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        pod_name = result.stdout.strip()
+        
+        if not pod_name:
+            # Try alternative label selector
+            cmd_alt = ["kubectl", "get", "pods", "-n", NS, 
+                      "-o", "jsonpath={.items[*].metadata.name}", f"--kubeconfig={kubeconfig_path}"]
+            result_alt = subprocess.run(cmd_alt, capture_output=True, text=True, timeout=30)
+            all_pods = result_alt.stdout.strip().split()
+            nats_pods = [p for p in all_pods if 'nats-box' in p.lower() or 'cpaas-nats' in p.lower()]
+            
+            if nats_pods:
+                return True, "Pod found (alternative search)", nats_pods[0]
+            
+            return False, "No pod found after scaling. Deployment may be misconfigured.", None
+        
+        return True, "Pod is ready", pod_name
+    
+    except subprocess.TimeoutExpired:
+        return False, "Timeout waiting for pod. The pod may be slow to start or the cluster is under heavy load.", None
+    except subprocess.CalledProcessError as e:
+        error_msg = e.stderr if e.stderr else str(e)
+        return False, f"kubectl command failed: {error_msg}", None
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}", None
+
+def _fetch_nats_streams(pc_ip, pod_name):
+    """Fetch NATS stream list from the pod."""
+    kubeconfig_path = _get_kubeconfig_path(pc_ip)
+    NS = "ntnx-ncm-datastore"
+    
+    try:
+        cmd = [
+            "kubectl", "exec", "-ti", "-n", NS, pod_name,
+            f"--kubeconfig={kubeconfig_path}",
+            "--", "nats", "stream", "ls"
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        
+        if result.returncode != 0:
+            return None, f"Command failed: {result.stderr}"
+        
+        return result.stdout, None
+    
+    except subprocess.TimeoutExpired:
+        return None, "Timeout fetching streams"
+    except Exception as e:
+        return None, f"Error: {str(e)}"
+
+def _parse_nats_stream_output(output):
+    """Parse the NATS stream ls output into structured data."""
+    streams = []
+    lines = output.split('\n')
+    
+    # Find the data section (after the header)
+    data_started = False
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('╭') or line.startswith('╰'):
+            continue
+        
+        if '│' not in line:
+            continue
+        
+        # Check if this is the header row
+        if 'Name' in line and 'Description' in line and 'Created' in line:
+            data_started = True
+            continue
+        
+        if '─' in line and '┼' in line:
+            continue
+        
+        if data_started and line.startswith('│'):
+            # Parse data row
+            parts = [p.strip() for p in line.split('│')[1:-1]]
+            if len(parts) >= 6:
+                name, description, created, messages, size, last_message = parts[:6]
+                
+                # Skip if this looks like a header separator
+                if '─' in name:
+                    continue
+                
+                streams.append({
+                    'name': name,
+                    'description': description,
+                    'created': created,
+                    'messages': messages,
+                    'size': size,
+                    'last_message': last_message
+                })
+    
+    return streams
+
+def _parse_last_message_to_seconds(last_msg):
+    """Convert last message time string to seconds ago."""
+    if last_msg == 'never':
+        return float('inf')
+    
+    # Parse formats like "19.85s", "1m7s", "1h47m12s", "19d16h23m8s"
+    total_seconds = 0
+    
+    # Extract days
+    if 'd' in last_msg:
+        days_part = last_msg.split('d')[0]
+        try:
+            total_seconds += int(days_part) * 86400
+            last_msg = last_msg.split('d')[1]
+        except:
+            pass
+    
+    # Extract hours
+    if 'h' in last_msg:
+        hours_part = last_msg.split('h')[0]
+        try:
+            total_seconds += int(hours_part) * 3600
+            last_msg = last_msg.split('h')[1]
+        except:
+            pass
+    
+    # Extract minutes
+    if 'm' in last_msg:
+        minutes_part = last_msg.split('m')[0]
+        try:
+            total_seconds += int(minutes_part) * 60
+            last_msg = last_msg.split('m')[1]
+        except:
+            pass
+    
+    # Extract seconds
+    if 's' in last_msg:
+        seconds_part = last_msg.split('s')[0]
+        try:
+            total_seconds += float(seconds_part)
+        except:
+            pass
+    
+    return total_seconds
+
+def _filter_streams_by_time(streams, hours=6):
+    """Filter streams to show only those updated within the last N hours."""
+    cutoff_seconds = hours * 3600
+    filtered = []
+    
+    for stream in streams:
+        last_msg_seconds = _parse_last_message_to_seconds(stream['last_message'])
+        if last_msg_seconds <= cutoff_seconds:
+            filtered.append(stream)
+    
+    return filtered
+
+@app.route("/nats_streams")
+def nats_streams_page():
+    """Render the NATS Stream monitoring page."""
+    return render_template("nats_streams.html")
+
+@app.route("/data_platform")
+def data_platform_page():
+    """Render the Data Platform Analyzer page."""
+    return render_template("data_platform.html")
+
+@app.route("/api/nats/pcs", methods=["GET"])
+def api_nats_get_pcs():
+    """Get all configured PCs."""
+    configs = _load_nats_pc_configs()
+    return jsonify({"ok": True, "pcs": configs})
+
+@app.route("/api/nats/pc", methods=["POST"])
+def api_nats_add_pc():
+    """Add a new PC configuration."""
+    data = request.get_json() or {}
+    
+    pc_ip = data.get("pc_ip", "").strip()
+    description = data.get("description", "").strip()
+    username = data.get("username", "nutanix").strip()
+    password = data.get("password", "nutanix/4u").strip()
+    frequency = int(data.get("frequency", 5))
+    
+    if not pc_ip:
+        return jsonify({"ok": False, "error": "PC IP is required"}), 400
+    
+    # Load existing configs
+    configs = _load_nats_pc_configs()
+    
+    # Check if PC already exists
+    for config in configs:
+        if config["pc_ip"] == pc_ip:
+            return jsonify({"ok": False, "error": "PC already exists"}), 400
+    
+    # Create kubeconfig
+    success, message = _create_kubeconfig(pc_ip, username, password)
+    if not success:
+        return jsonify({"ok": False, "error": message}), 500
+    
+    # Add new config
+    new_config = {
+        "pc_ip": pc_ip,
+        "description": description,
+        "username": username,
+        "password": password,
+        "frequency": frequency,
+        "added_at": dt.datetime.now().isoformat(),
+        "last_fetch": None,
+        "status": "active"
+    }
+    
+    configs.append(new_config)
+    _save_nats_pc_configs(configs)
+    
+    return jsonify({"ok": True, "message": "PC added successfully", "pc": new_config})
+
+@app.route("/api/nats/pc/<pc_ip>", methods=["DELETE"])
+def api_nats_delete_pc(pc_ip):
+    """Delete a PC configuration."""
+    configs = _load_nats_pc_configs()
+    
+    # Remove the PC
+    configs = [c for c in configs if c["pc_ip"] != pc_ip]
+    _save_nats_pc_configs(configs)
+    
+    # Optionally delete kubeconfig file
+    kubeconfig_path = _get_kubeconfig_path(pc_ip)
+    if kubeconfig_path.exists():
+        try:
+            kubeconfig_path.unlink()
+        except:
+            pass
+    
+    return jsonify({"ok": True, "message": "PC deleted successfully"})
+
+@app.route("/api/nats/streams/<pc_ip>", methods=["GET"])
+def api_nats_get_streams(pc_ip):
+    """Get NATS streams for a specific PC."""
+    # Check if PC exists
+    configs = _load_nats_pc_configs()
+    pc_config = None
+    for config in configs:
+        if config["pc_ip"] == pc_ip:
+            pc_config = config
+            break
+    
+    if not pc_config:
+        return jsonify({"ok": False, "error": "PC not found"}), 404
+    
+    # Get kubeconfig or create it
+    kubeconfig_path = _get_kubeconfig_path(pc_ip)
+    if not kubeconfig_path.exists():
+        success, message = _create_kubeconfig(
+            pc_ip, 
+            pc_config["username"], 
+            pc_config["password"]
+        )
+        if not success:
+            return jsonify({"ok": False, "error": message}), 500
+    
+    # Ensure NATS box pod is running
+    success, message, pod_name = _ensure_nats_box_pod(pc_ip)
+    if not success:
+        return jsonify({"ok": False, "error": message}), 500
+    
+    # Fetch streams
+    output, error = _fetch_nats_streams(pc_ip, pod_name)
+    if error:
+        return jsonify({"ok": False, "error": error}), 500
+    
+    # Parse streams
+    streams = _parse_nats_stream_output(output)
+    
+    # Save to file with timestamp
+    stream_file = NATS_STREAM_DATA_DIR / f"{pc_ip.replace('.', '_')}_streams.json"
+    stream_data = {
+        "pc_ip": pc_ip,
+        "timestamp": dt.datetime.now().isoformat(),
+        "pod_name": pod_name,
+        "streams": streams,
+        "raw_output": output
+    }
+    
+    with open(stream_file, "w") as f:
+        json.dump(stream_data, f, indent=2)
+    
+    # Update last fetch time
+    for config in configs:
+        if config["pc_ip"] == pc_ip:
+            config["last_fetch"] = dt.datetime.now().isoformat()
+            break
+    _save_nats_pc_configs(configs)
+    
+    # Filter streams by 6 hours
+    hours_filter = int(request.args.get("hours", 6))
+    filtered_streams = _filter_streams_by_time(streams, hours_filter)
+    
+    return jsonify({
+        "ok": True,
+        "pc_ip": pc_ip,
+        "timestamp": stream_data["timestamp"],
+        "pod_name": pod_name,
+        "total_streams": len(streams),
+        "filtered_streams": len(filtered_streams),
+        "streams": filtered_streams,
+        "all_streams": streams
+    })
+
+@app.route("/api/nats/streams/<pc_ip>/history", methods=["GET"])
+def api_nats_get_stream_history(pc_ip):
+    """Get historical data for a specific stream."""
+    stream_name = request.args.get("stream_name")
+    if not stream_name:
+        return jsonify({"ok": False, "error": "stream_name parameter required"}), 400
+    
+    # Read historical data from file
+    stream_file = NATS_STREAM_DATA_DIR / f"{pc_ip.replace('.', '_')}_streams.json"
+    
+    if not stream_file.exists():
+        return jsonify({"ok": False, "error": "No data available"}), 404
+    
+    try:
+        with open(stream_file, "r") as f:
+            data = json.load(f)
+        
+        # Find the specific stream
+        stream_data = None
+        for stream in data.get("streams", []):
+            if stream["name"] == stream_name:
+                stream_data = stream
+                break
+        
+        if not stream_data:
+            return jsonify({"ok": False, "error": "Stream not found"}), 404
+        
+        return jsonify({
+            "ok": True,
+            "stream": stream_data,
+            "timestamp": data.get("timestamp")
+        })
+    
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+################################################################################
+# Data Platform Analyzer Routes
+################################################################################
+
+@app.route("/api/data_platform/logs", methods=["POST"])
+def api_data_platform_logs():
+    """Fetch logs from data platform components."""
+    data = request.get_json() or {}
+    
+    pc_ip = data.get("pc_ip", "").strip()
+    namespace = data.get("namespace", "ntnx-ncm-common")
+    pods = data.get("pods", [])
+    minutes = int(data.get("minutes", 15))
+    
+    if not pods:
+        return jsonify({"ok": False, "error": "No pods selected"}), 400
+    
+    # Determine kubeconfig to use
+    if pc_ip:
+        kubeconfig_path = KUBECONFIG_DIR / f"{pc_ip}_kubeconfig"
+        if not kubeconfig_path.exists():
+            return jsonify({"ok": False, "error": f"Kubeconfig not found for {pc_ip}"}), 404
+        kubeconfig_arg = f"--kubeconfig={kubeconfig_path}"
+    else:
+        kubeconfig_arg = ""
+    
+    all_logs = []
+    pod_names = []
+    error_count = 0
+    warning_count = 0
+    
+    try:
+        # Calculate time window
+        since_time = f"{minutes}m"
+        
+        for pod_prefix in pods:
+            # Get actual pod name
+            cmd = ["kubectl", "get", "pods", "-n", namespace, "-o", "name"]
+            if kubeconfig_arg:
+                cmd.append(kubeconfig_arg)
+            
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            
+            if result.returncode != 0:
+                all_logs.append(f"[ERROR] Failed to list pods in namespace {namespace}: {result.stderr}")
+                continue
+            
+            # Find matching pods
+            matching_pods = [
+                line.replace("pod/", "").strip()
+                for line in result.stdout.split('\n')
+                if pod_prefix in line
+            ]
+            
+            if not matching_pods:
+                all_logs.append(f"[WARNING] No pods found matching '{pod_prefix}' in namespace {namespace}")
+                continue
+            
+            # Fetch logs from each matching pod
+            for pod_name in matching_pods:
+                pod_names.append(pod_name)
+                all_logs.append(f"\n{'='*80}")
+                all_logs.append(f"Pod: {pod_name} (namespace: {namespace})")
+                all_logs.append(f"{'='*80}\n")
+                
+                cmd = ["kubectl", "logs", pod_name, "-n", namespace, f"--since={since_time}", "--tail=1000"]
+                if kubeconfig_arg:
+                    cmd.append(kubeconfig_arg)
+                
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                
+                if result.returncode != 0:
+                    all_logs.append(f"[ERROR] Failed to fetch logs from {pod_name}: {result.stderr}")
+                else:
+                    logs = result.stdout
+                    all_logs.append(logs)
+                    
+                    # Count errors and warnings
+                    for line in logs.split('\n'):
+                        if 'ERROR' in line.upper():
+                            error_count += 1
+                        if 'WARN' in line.upper():
+                            warning_count += 1
+        
+        combined_logs = '\n'.join(all_logs)
+        line_count = len(combined_logs.split('\n'))
+        
+        return jsonify({
+            "ok": True,
+            "logs": combined_logs,
+            "line_count": line_count,
+            "stats": {
+                "total_lines": line_count,
+                "errors": error_count,
+                "warnings": warning_count,
+                "pods": pod_names
+            }
+        })
+    
+    except subprocess.TimeoutExpired:
+        return jsonify({"ok": False, "error": "Timeout while fetching logs"}), 500
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.route("/api/restart-service", methods=["POST"])
+def api_restart_service():
+    """
+    Restart the bulk-snapshots-ui service.
+    Checks for running jobs first and requires confirmation if jobs exist.
+    """
+    data = request.get_json() or {}
+    force = data.get("force", False)  # User confirmed despite running jobs
+    
+    # Check for running jobs
+    running_jobs = []
+    with _log_jobs_lock:
+        for job_id, job_info in _log_jobs.items():
+            if job_info.get("status") == "running":
+                running_jobs.append({
+                    "job_id": job_id,
+                    "feature": job_info.get("feature", "unknown"),
+                    "run_id": job_info.get("run_id", job_id),
+                    "status": job_info.get("status"),
+                    "pc_host": job_info.get("pc_host", ""),
+                    "started_at": job_info.get("started_at", "")
+                })
+    
+    # If jobs are running and not forced, return warning
+    if running_jobs and not force:
+        return jsonify({
+            "success": False,
+            "needs_confirmation": True,
+            "running_jobs": running_jobs,
+            "message": f"There are {len(running_jobs)} job(s) currently running. Restarting will terminate them."
+        }), 200
+    
+    # Proceed with restart - use background thread to delay restart after sending response
+    def delayed_restart():
+        """Restart service after a small delay to allow response to be sent"""
+        import time
+        time.sleep(0.5)  # Give time for response to be sent
+        try:
+            subprocess.run(
+                ["sudo", "systemctl", "restart", "bulk-snapshots-ui"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+        except Exception as e:
+            app.logger.error(f"Background restart failed: {e}")
+    
+    # Start restart in background thread
+    import threading
+    restart_thread = threading.Thread(target=delayed_restart, daemon=True)
+    restart_thread.start()
+    
+    # Send response immediately (before restart kills the process)
+    return jsonify({
+        "success": True,
+        "message": "Service restart initiated. Page will reload automatically."
+    }), 200
 
 
 if __name__ == "__main__":

@@ -70,6 +70,40 @@
       gap: 0.75rem;
     }
     
+    .action-center-right {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    
+    .action-center-btn-restart {
+      background: transparent;
+      border: 2px solid #EF4444;
+      color: #EF4444;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.875rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    
+    .action-center-btn-restart:hover:not(:disabled) {
+      background: #EF4444;
+      color: white;
+      box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+      transform: translateY(-1px);
+    }
+    
+    .action-center-btn-restart:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    
     /* Sidebar */
     .sidebar {
       width: 240px;
@@ -818,6 +852,15 @@
     <a href="{{ url_for('index') }}" class="action-center-brand">
       ⚡ Nutanix Operations
     </a>
+    <div class="action-center-right">
+      <button type="button" class="action-center-btn-restart" onclick="handleRestartService()" title="Restart Service">
+        <svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
+          <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+          <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+        </svg>
+        Restart Service
+      </button>
+    </div>
   </div>
 
   <div class="body-content">
@@ -837,6 +880,8 @@
         <a href="{{ url_for('ipfix_traffic') }}" class="nav-item">IPFIX Traffic</a>
         <a href="{{ url_for('cg_reports') }}" class="nav-item">CG</a>
         <a href="{{ url_for('sc_page') }}" class="nav-item">SC</a>
+        <a href="{{ url_for('data_platform_page') }}" class="nav-item">Data Platform</a>
+        <a href="{{ url_for('nats_streams_page') }}" class="nav-item">NATS Stream Monitor</a>
         <a href="{{ url_for('additional') }}" class="nav-item">Additional</a>
       </nav>
     </div><!-- /.sidebar -->
@@ -2903,6 +2948,44 @@
         }
       } catch (error) {
         alert(`❌ Failed to start bulk delete job:\n${error.message}`);
+      }
+    }
+    
+    // ═════════════════════════════════════════════════════════════════════
+    // Service Restart Handler
+    // ═════════════════════════════════════════════════════════════════════
+    
+    async function handleRestartService() {
+      const restartBtn = document.querySelector('.action-center-btn-restart');
+      if (restartBtn.disabled) return;
+      
+      const confirmed = confirm('⚠️ This will restart the service and may interrupt running jobs.\n\nDo you want to continue?');
+      if (!confirmed) return;
+      
+      try {
+        restartBtn.disabled = true;
+        
+        const response = await fetch('/api/restart-service', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true })
+        });
+        
+        const data = await response.json();
+        
+        if (data.success) {
+          alert('✅ Service is restarting. Page will reload in 3 seconds...');
+          setTimeout(() => {
+            window.location.reload();
+          }, 3000);
+        } else {
+          alert('❌ Failed to restart service: ' + (data.message || 'Unknown error'));
+          restartBtn.disabled = false;
+        }
+      } catch (error) {
+        console.error('Error restarting service:', error);
+        alert('❌ Failed to communicate with server: ' + error.message);
+        restartBtn.disabled = false;
       }
     }
   </script>
