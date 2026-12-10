@@ -112,11 +112,123 @@
 
     <div class="main-content">
       <h1>Data Platform Analyzer</h1>
-      <p class="sub">Analyze config data processor flow and component logs</p>
+      <p class="sub">Comprehensive log analysis framework for tracking service-to-service communication, data flow metrics, request tracking, and pipeline health</p>
 
-      <!-- Data Flow Diagram -->
+      <!-- Overview Card -->
       <div class="card">
-        <h3 class="section-title">📊 Config Data Flow Architecture</h3>
+        <h2 class="section-title">📊 Data Platform Overview</h2>
+        <p style="margin-bottom: 1rem;">
+          Comprehensive framework for analyzing data platform component logs to track:
+        </p>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-top: 1rem;">
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">✅ Data Flow</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">Received → Processed → Transferred → Failed</div>
+          </div>
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">🔄 Service Communication</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">Track requests across all components</div>
+          </div>
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">📈 Performance</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">Duration, throughput, success rates</div>
+          </div>
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">🔍 Request Tracking</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">End-to-end UUID tracking</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Run Analysis Job -->
+      <div class="card">
+        <h2 class="section-title">🚀 Run Pipeline Analysis</h2>
+        <p style="margin-bottom: 1rem; color: var(--text-muted);">
+          Analyze data platform logs to track service-to-service communication, data flow metrics, and pipeline health.
+        </p>
+
+        <!-- Fetch Options -->
+        <div style="margin-bottom: 1rem;">
+          <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+            <input type="checkbox" id="dp-fetch-fresh" checked style="width: auto;" />
+            <span style="font-weight: 600;">Fetch fresh logs from PC before analyzing</span>
+          </label>
+          <div class="help" style="margin-left: 1.5rem;">
+            When enabled, component logs are pulled from Prism Central via SSH + kubectl. Disable to analyze existing logs on disk.
+          </div>
+        </div>
+
+        <!-- PC Connection (shown when fetch fresh is enabled) -->
+        <div id="dp-pc-config" class="grid" style="margin-bottom: 1rem;">
+          <div>
+            <label for="dp-pc-ip">PC IP Address</label>
+            <input type="text" id="dp-pc-ip" placeholder="10.122.27.240" value="10.122.27.240" />
+          </div>
+          <div>
+            <label for="dp-ssh-username">SSH Username</label>
+            <input type="text" id="dp-ssh-username" placeholder="nutanix" value="nutanix" />
+          </div>
+          <div>
+            <label for="dp-ssh-password">SSH Password</label>
+            <input type="password" id="dp-ssh-password" placeholder="nutanix/4u" value="nutanix/4u" />
+          </div>
+        </div>
+
+        <!-- Log Directory (shown when NOT fetching fresh) -->
+        <div id="dp-log-dir-config" style="display: none; margin-bottom: 1rem;">
+          <label for="dp-log-dir">Log Directory Path</label>
+          <input type="text" id="dp-log-dir" placeholder="/home/mohan.as1/projects/snapshot_test/del" value="/home/mohan.as1/projects/snapshot_test/del" />
+          <div class="help">Directory containing component log files (NATS, Data Processor, DCIS, etc.)</div>
+        </div>
+
+        <!-- Analysis Type -->
+        <div style="margin-bottom: 1rem;">
+          <label>Analysis Type</label>
+          <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem;">
+            <div class="time-preset active" data-analysis="pipeline">
+              📊 Complete Pipeline Flow
+            </div>
+            <div class="time-preset" data-analysis="request">
+              🔍 Track Request UUID
+            </div>
+            <div class="time-preset" data-analysis="throughput">
+              📈 Hourly Throughput
+            </div>
+          </div>
+        </div>
+
+        <!-- Request UUID Input (shown only for request tracking) -->
+        <div id="dp-request-uuid-config" style="display: none; margin-bottom: 1rem;">
+          <label for="dp-request-uuid">Request UUID</label>
+          <input type="text" id="dp-request-uuid" placeholder="e.g., 12345678-1234-5678-1234-567812345678" />
+          <div class="help">Enter the request UUID to track through all components</div>
+        </div>
+
+        <!-- Time Range -->
+        <div style="margin-bottom: 1rem;">
+          <label>Analyze Time Range</label>
+          <div class="time-presets" style="margin-top: 0.5rem;">
+            <div class="time-preset dp-time" data-range="all">All</div>
+            <div class="time-preset dp-time active" data-range="1h">Last 1h</div>
+            <div class="time-preset dp-time" data-range="6h">Last 6h</div>
+            <div class="time-preset dp-time" data-range="24h">Last 24h</div>
+            <div class="time-preset dp-time" data-range="7d">Last 7d</div>
+          </div>
+          <div class="help">Entire log will be analyzed (no time filter).</div>
+        </div>
+
+        <!-- Actions -->
+        <div class="actions">
+          <button class="btn btn-primary" onclick="runDataPlatformAnalysis()">
+            🚀 Run Analysis
+          </button>
+          <div id="dp-run-msg" class="msg"></div>
+        </div>
+      </div>
+
+      <!-- Architecture Diagram -->
+      <div class="card">
+        <h2 class="section-title">🏗️ Data Flow Architecture</h2>
         <div class="flow-diagram">
           <div class="flow-row">
             <div class="flow-node receiver">Infra Receiver</div>
@@ -125,24 +237,20 @@
             <div class="flow-arrow">→</div>
             <div class="flow-node processor">Data Processor</div>
             <div class="flow-arrow">→</div>
+            <div class="flow-node service">DCIS</div>
+            <div class="flow-arrow">→</div>
             <div class="flow-split">
-              <div class="flow-branch">
-                <div class="flow-node service">DCIS</div>
-                <div class="flow-arrow">→</div>
-                <div class="flow-split">
-                  <div class="flow-node storage">IDF</div>
-                  <div class="flow-node storage">ClickHouse</div>
-                  <div class="flow-node storage">ArcadeDB</div>
-                </div>
+              <div style="display: flex; flex-direction: column; gap: 0.5rem;">
+                <div class="flow-node storage">IDF</div>
+                <div class="flow-node storage">ClickHouse</div>
+                <div class="flow-node storage">ArcadeDB</div>
               </div>
-              <div class="flow-branch">
-                <div class="flow-node service">DMIS</div>
-                <div class="flow-arrow">→</div>
-                <div class="flow-split">
-                  <div class="flow-node storage">IDF</div>
-                  <div class="flow-node storage">ClickHouse</div>
-                </div>
-              </div>
+            </div>
+          </div>
+          <div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-gray);">
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;"><strong>Network Flow Path:</strong></div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">
+              Network Receiver → NATS → Network Log Processing
             </div>
           </div>
           <div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-gray); font-size: 0.85rem; color: var(--text-muted);">
@@ -156,235 +264,337 @@
         </div>
       </div>
 
-      <!-- Pod Selection -->
+      <!-- Component Logs Table -->
       <div class="card">
-        <h3 class="section-title">🔍 Select Components to Analyze</h3>
-        <div class="grid">
-          <div>
-            <label for="pc-ip">PC IP / Kubeconfig</label>
-            <input type="text" id="pc-ip" placeholder="10.x.x.x" />
-            <div class="help">Leave empty to use default kubeconfig</div>
-          </div>
-          <div>
-            <label for="namespace">Namespace</label>
-            <select id="namespace">
-              <option value="ntnx-ncm-common">ntnx-ncm-common</option>
-              <option value="ntnx-ncm-datastore">ntnx-ncm-datastore</option>
-              <option value="nc-system">nc-system</option>
-              <option value="domain-manager">domain-manager</option>
-            </select>
-          </div>
-        </div>
-        
-        <div style="margin-top: 1rem;">
-          <label>Select Pods to Analyze:</label>
-          <div class="pod-selector">
-            <div class="pod-chip" data-pod="nutanix-infra-data-receiver">Infra Receiver</div>
-            <div class="pod-chip selected" data-pod="ncm-data-processor">Data Processor</div>
-            <div class="pod-chip" data-pod="dcis">DCIS</div>
-            <div class="pod-chip" data-pod="dmis">DMIS</div>
-            <div class="pod-chip" data-pod="idf-statefulset">IDF</div>
-            <div class="pod-chip" data-pod="ncm-platform-arcadedb">ArcadeDB</div>
-          </div>
-        </div>
-        
-        <div style="margin-top: 1rem;">
-          <label>Time Range:</label>
-          <div class="time-presets">
-            <div class="time-preset" data-minutes="5">Last 5 min</div>
-            <div class="time-preset active" data-minutes="15">Last 15 min</div>
-            <div class="time-preset" data-minutes="30">Last 30 min</div>
-            <div class="time-preset" data-minutes="60">Last 1 hour</div>
-            <div class="time-preset" data-minutes="180">Last 3 hours</div>
-          </div>
-        </div>
-        
-        <div class="actions">
-          <button class="btn btn-primary" onclick="fetchLogs()">Fetch Logs</button>
-          <button class="btn btn-secondary" onclick="clearLogs()">Clear</button>
-          <div id="fetch-msg" class="msg"></div>
+        <h2 class="section-title">📋 Available Components</h2>
+        <div style="overflow-x: auto;">
+          <table style="width: 100%; border-collapse: collapse;">
+            <thead>
+              <tr style="background: #f3f4f6;">
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Component</th>
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Log Files</th>
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>NATS</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>nats-{0,1,2}.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Message broker, stream management</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Data Processor</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>ncm-data-processor.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Config data processing, enrichment, validation</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Network Receiver</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>ncm-network-log-receiver.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Network flow data ingestion</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>DCIS</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>dcis.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Config ingestion service, graph operations</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>IDF</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>idf.log, dm_idf.log, ss_idf.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Data store operations</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>ClickHouse</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>chi-clickhouse-*.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Analytics database</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>ArcadeDB</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><code>ncm-platform-arcadedb-*.log</code></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Graph database</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
-      <!-- Logs Display -->
+      <!-- Analysis Scripts -->
       <div class="card">
-        <h3 class="section-title">📄 Component Logs</h3>
-        <div class="stats" id="log-stats"></div>
-        <div class="log-box" id="log-output">Click "Fetch Logs" to retrieve component logs...</div>
-      </div>
-
-      <!-- Analysis Section -->
-      <div class="card">
-        <h3 class="section-title">🔬 Log Analysis</h3>
-        <div class="grid">
-          <div>
-            <label for="filter-level">Filter by Level</label>
-            <select id="filter-level">
-              <option value="">All Levels</option>
-              <option value="ERROR">ERROR</option>
-              <option value="WARN">WARN</option>
-              <option value="INFO">INFO</option>
-              <option value="DEBUG">DEBUG</option>
-            </select>
+        <h2 class="section-title">🔧 Analysis Scripts</h2>
+        <p style="margin-bottom: 1rem;">
+          Use these scripts to analyze data platform logs. See <code>DATA_PLATFORM_LOG_ANALYSIS.md</code> for complete documentation.
+        </p>
+        
+        <div style="display: grid; gap: 1rem;">
+          <!-- Script 1 -->
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">📊 Complete Pipeline Flow Analysis</div>
+            <code style="display: block; background: #111827; color: #e5e7eb; padding: 0.5rem; border-radius: 4px; font-size: 0.85rem; margin: 0.5rem 0;">
+              ./analyze_pipeline_flow.sh [log_dir]
+            </code>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">
+              Generates JSON report with success rates, entity counts, performance metrics, and health status.
+            </div>
           </div>
-          <div>
-            <label for="search-text">Search Text</label>
-            <input type="text" id="search-text" placeholder="Search in logs..." />
+
+          <!-- Script 2 -->
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">🔍 Request UUID Tracker</div>
+            <code style="display: block; background: #111827; color: #e5e7eb; padding: 0.5rem; border-radius: 4px; font-size: 0.85rem; margin: 0.5rem 0;">
+              ./track_request.sh &lt;REQUEST_UUID&gt; [log_dir]
+            </code>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">
+              Track specific request through all logs with detailed flow and metrics per stage.
+            </div>
+          </div>
+
+          <!-- Script 3 -->
+          <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+            <div style="font-weight: 600; margin-bottom: 0.5rem;">📈 Hourly Throughput Report</div>
+            <code style="display: block; background: #111827; color: #e5e7eb; padding: 0.5rem; border-radius: 4px; font-size: 0.85rem; margin: 0.5rem 0;">
+              ./hourly_throughput.sh [dcis_log_file]
+            </code>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">
+              Generate hourly throughput reports with requests/hour, entities/hour, and durations.
+            </div>
           </div>
         </div>
-        <div class="actions">
-          <button class="btn btn-primary" onclick="applyFilters()">Apply Filters</button>
-          <button class="btn btn-secondary" onclick="downloadLogs()">Download Logs</button>
+        
+        <div style="margin-top: 1rem; padding: 0.75rem; background: #dbeafe; border: 1px solid #3b82f6; border-radius: 8px;">
+          <div style="font-weight: 600; color: #1e40af; margin-bottom: 0.5rem;">📚 Documentation</div>
+          <div style="font-size: 0.85rem; color: #1e40af;">
+            See <code>DATA_PLATFORM_LOG_ANALYSIS.md</code> and <code>DATA_PLATFORM_README.md</code> for complete usage guide, examples, and analysis methodology.
+          </div>
+        </div>
+      </div>
+
+      <!-- Recent Jobs -->
+      <div class="card">
+        <h2 class="section-title">📋 Recent Analysis Jobs</h2>
+        <div id="dp-recent-jobs">
+          <div style="text-align: center; padding: 2rem; color: var(--text-muted);">
+            No recent jobs. Run an analysis to get started.
+          </div>
+        </div>
+      </div>
+
+      <!-- Key Metrics -->
+      <div class="card">
+        <h2 class="section-title">🎯 Key Metrics to Track</h2>
+        <div style="overflow-x: auto;">
+          <table style="width: 100%; border-collapse: collapse;">
+            <thead>
+              <tr style="background: #f3f4f6;">
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Metric</th>
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Formula</th>
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Target</th>
+                <th style="padding: 0.75rem; text-align: left; border: 1px solid var(--border-gray);">Critical</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Success Rate</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">(Successful / Total) × 100</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #059669;">>99%</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #dc2626;"><95%</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Avg Processing Time</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Sum(durations) / Count</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #059669;"><1s</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #dc2626;">>5s</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Throughput</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">Requests / Hour</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #059669;">>1000</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #dc2626;"><100</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Error Rate</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">(Errors / Total) × 100</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #059669;"><1%</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #dc2626;">>5%</td>
+              </tr>
+              <tr>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);"><strong>Graph Operation Success</strong></td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray);">(Successful Upserts / Total) × 100</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #059669;">>99%</td>
+                <td style="padding: 0.75rem; border: 1px solid var(--border-gray); color: #dc2626;"><95%</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
   </div>
 
   <script>
-    let currentLogs = '';
-    let selectedPods = ['ncm-data-processor'];
-    let selectedMinutes = 15;
+    let dpAnalysisType = 'pipeline';
+    let dpTimeRange = '1h';
 
-    // Pod selection
-    document.querySelectorAll('.pod-chip').forEach(chip => {
-      chip.addEventListener('click', function() {
-        const pod = this.getAttribute('data-pod');
-        if (this.classList.contains('selected')) {
-          this.classList.remove('selected');
-          selectedPods = selectedPods.filter(p => p !== pod);
-        } else {
-          this.classList.add('selected');
-          selectedPods.push(pod);
+    // Initialize page
+    document.addEventListener('DOMContentLoaded', function() {
+      // Fetch fresh toggle
+      document.getElementById('dp-fetch-fresh').addEventListener('change', function() {
+        document.getElementById('dp-pc-config').style.display = this.checked ? 'grid' : 'none';
+        document.getElementById('dp-log-dir-config').style.display = this.checked ? 'none' : 'block';
+      });
+
+      // Analysis type selection
+      document.querySelectorAll('[data-analysis]').forEach(el => {
+        el.addEventListener('click', function() {
+          document.querySelectorAll('[data-analysis]').forEach(e => e.classList.remove('active'));
+          this.classList.add('active');
+          dpAnalysisType = this.getAttribute('data-analysis');
+          
+          // Show/hide request UUID input
+          document.getElementById('dp-request-uuid-config').style.display = 
+            dpAnalysisType === 'request' ? 'block' : 'none';
+        });
+      });
+
+      // Time range selection
+      document.querySelectorAll('.dp-time').forEach(el => {
+        el.addEventListener('click', function() {
+          document.querySelectorAll('.dp-time').forEach(e => e.classList.remove('active'));
+          this.classList.add('active');
+          dpTimeRange = this.getAttribute('data-range');
+        });
+      });
+
+      // Load recent jobs
+      loadRecentDataPlatformJobs();
+    });
+
+    // Run Data Platform Analysis
+    async function runDataPlatformAnalysis() {
+      const msgEl = document.getElementById('dp-run-msg');
+      const fetchFresh = document.getElementById('dp-fetch-fresh').checked;
+      
+      // Build payload
+      const payload = {
+        analysis_type: dpAnalysisType,
+        time_range: dpTimeRange,
+        fetch_fresh: fetchFresh
+      };
+
+      if (fetchFresh) {
+        payload.pc_ip = document.getElementById('dp-pc-ip').value.trim();
+        payload.username = document.getElementById('dp-ssh-username').value.trim();
+        payload.password = document.getElementById('dp-ssh-password').value.trim();
+        
+        if (!payload.pc_ip || !payload.username || !payload.password) {
+          msgEl.textContent = '❌ Please provide PC IP, username, and password';
+          msgEl.className = 'msg error';
+          return;
         }
-      });
-    });
-
-    // Time preset selection
-    document.querySelectorAll('.time-preset').forEach(preset => {
-      preset.addEventListener('click', function() {
-        document.querySelectorAll('.time-preset').forEach(p => p.classList.remove('active'));
-        this.classList.add('active');
-        selectedMinutes = parseInt(this.getAttribute('data-minutes'));
-      });
-    });
-
-    async function fetchLogs() {
-      const msgEl = document.getElementById('fetch-msg');
-      const logOutput = document.getElementById('log-output');
-      const pcIp = document.getElementById('pc-ip').value.trim();
-      const namespace = document.getElementById('namespace').value;
-      
-      if (selectedPods.length === 0) {
-        msgEl.textContent = 'Please select at least one pod';
-        msgEl.className = 'msg error';
-        return;
+      } else {
+        payload.log_dir = document.getElementById('dp-log-dir').value.trim();
+        
+        if (!payload.log_dir) {
+          msgEl.textContent = '❌ Please provide log directory path';
+          msgEl.className = 'msg error';
+          return;
+        }
       }
-      
-      msgEl.textContent = 'Fetching logs...';
+
+      // Add request UUID if tracking
+      if (dpAnalysisType === 'request') {
+        payload.request_uuid = document.getElementById('dp-request-uuid').value.trim();
+        
+        if (!payload.request_uuid) {
+          msgEl.textContent = '❌ Please provide request UUID to track';
+          msgEl.className = 'msg error';
+          return;
+        }
+      }
+
+      msgEl.textContent = '🚀 Starting analysis job...';
       msgEl.className = 'msg';
-      logOutput.textContent = 'Fetching logs from selected pods...';
-      
+
       try {
-        const response = await fetch('/api/data_platform/logs', {
+        const response = await fetch('/api/data_platform/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            pc_ip: pcIp,
-            namespace: namespace,
-            pods: selectedPods,
-            minutes: selectedMinutes
-          })
+          body: JSON.stringify(payload)
         });
-        
+
         const result = await response.json();
-        
+
         if (result.ok) {
-          currentLogs = result.logs || '';
-          logOutput.textContent = currentLogs || 'No logs found';
-          msgEl.textContent = `✓ Fetched ${result.line_count || 0} lines`;
+          // Redirect to job page
+          msgEl.textContent = `✅ Analysis started! Job ID: ${result.job_id}`;
           msgEl.className = 'msg success';
-          
-          // Update stats
-          updateStats(result);
+          window.location.href = result.job_url;
         } else {
-          msgEl.textContent = result.error || 'Failed to fetch logs';
+          msgEl.textContent = `❌ ${result.error || 'Failed to start analysis'}`;
           msgEl.className = 'msg error';
-          logOutput.textContent = 'Error: ' + (result.error || 'Unknown error');
         }
       } catch (error) {
-        msgEl.textContent = 'Error: ' + error.message;
+        msgEl.textContent = `❌ Error: ${error.message}`;
         msgEl.className = 'msg error';
-        logOutput.textContent = 'Error: ' + error.message;
       }
     }
 
-    function updateStats(result) {
-      const statsEl = document.getElementById('log-stats');
-      const stats = result.stats || {};
+    // Load Recent Jobs
+    async function loadRecentDataPlatformJobs() {
+      const container = document.getElementById('dp-recent-jobs');
       
-      let html = '';
-      if (stats.total_lines) html += `<span class="stat">📊 ${stats.total_lines} lines</span>`;
-      if (stats.errors) html += `<span class="stat" style="color: #ef4444;">❌ ${stats.errors} errors</span>`;
-      if (stats.warnings) html += `<span class="stat" style="color: #f59e0b;">⚠️ ${stats.warnings} warnings</span>`;
-      if (stats.pods) html += `<span class="stat">🔧 ${stats.pods.length} pods</span>`;
-      
-      statsEl.innerHTML = html;
-    }
+      try {
+        const response = await fetch('/api/data_platform/jobs');
+        const result = await response.json();
 
-    function clearLogs() {
-      currentLogs = '';
-      document.getElementById('log-output').textContent = 'Click "Fetch Logs" to retrieve component logs...';
-      document.getElementById('log-stats').innerHTML = '';
-      document.getElementById('fetch-msg').textContent = '';
-    }
-
-    function applyFilters() {
-      const level = document.getElementById('filter-level').value;
-      const searchText = document.getElementById('search-text').value.toLowerCase();
-      
-      if (!currentLogs) {
-        alert('No logs to filter. Please fetch logs first.');
-        return;
-      }
-      
-      let filtered = currentLogs;
-      const lines = filtered.split('\n');
-      let result = [];
-      
-      for (const line of lines) {
-        let include = true;
-        
-        // Filter by level
-        if (level && !line.includes(level)) {
-          include = false;
+        if (result.ok && result.jobs && result.jobs.length > 0) {
+          let html = '<div style="display: grid; gap: 0.75rem;">';
+          
+          result.jobs.forEach(job => {
+            const statusColor = job.status === 'completed' ? '#059669' : 
+                                job.status === 'failed' ? '#dc2626' : '#f59e0b';
+            const statusIcon = job.status === 'completed' ? '✅' : 
+                               job.status === 'failed' ? '❌' : '⏳';
+            
+            html += `
+              <div style="background: #f8fafc; border: 1px solid var(--border-gray); border-radius: 8px; padding: 1rem;">
+                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 0.5rem;">
+                  <div style="font-weight: 600;">${statusIcon} ${job.analysis_type_label || job.analysis_type}</div>
+                  <div style="font-size: 0.75rem; color: var(--text-muted);">${job.timestamp}</div>
+                </div>
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">
+                  Job ID: <code style="background: #e5e7eb; padding: 0.1rem 0.3rem; border-radius: 3px;">${job.job_id}</code>
+                </div>
+                <div style="display: flex; gap: 0.5rem; align-items: center;">
+                  <span style="font-size: 0.85rem; padding: 0.2rem 0.5rem; border-radius: 999px; background: ${statusColor}20; color: ${statusColor}; font-weight: 600;">
+                    ${job.status}
+                  </span>
+                  ${job.status === 'completed' ? `
+                    <a href="/api/data_platform/result/${job.job_id}" target="_blank" 
+                       style="font-size: 0.85rem; color: var(--primary-blue); text-decoration: none; font-weight: 600;">
+                      📄 View Report
+                    </a>
+                  ` : ''}
+                  ${job.log_file ? `
+                    <a href="/api/logs/${job.log_file.split('/').pop()}" target="_blank"
+                       style="font-size: 0.85rem; color: var(--text-muted); text-decoration: none;">
+                      📋 View Log
+                    </a>
+                  ` : ''}
+                </div>
+              </div>
+            `;
+          });
+          
+          html += '</div>';
+          container.innerHTML = html;
+        } else {
+          container.innerHTML = `
+            <div style="text-align: center; padding: 2rem; color: var(--text-muted);">
+              No recent jobs. Run an analysis to get started.
+            </div>
+          `;
         }
-        
-        // Filter by search text
-        if (searchText && !line.toLowerCase().includes(searchText)) {
-          include = false;
-        }
-        
-        if (include) {
-          result.push(line);
-        }
+      } catch (error) {
+        console.error('Error loading jobs:', error);
       }
-      
-      document.getElementById('log-output').textContent = result.join('\n') || 'No matching logs found';
-    }
-
-    function downloadLogs() {
-      if (!currentLogs) {
-        alert('No logs to download');
-        return;
-      }
-      
-      const blob = new Blob([currentLogs], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `data_platform_logs_${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.txt`;
-      a.click();
-      URL.revokeObjectURL(url);
     }
 
     // Service Restart Handler

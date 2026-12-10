@@ -1,6 +1,6 @@
 {
   "pc_ip": "10.122.27.239",
-  "timestamp": "2026-12-01T08:22:20.841425",
+  "timestamp": "2026-12-10T02:59:48.045524",
   "pod_name": "cpaas-nats-box-65595c99b4-ctj2q",
   "streams": [
     {
@@ -9,7 +9,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "8.24s"
+      "last_message": "2m39s"
     },
     {
       "name": "PCNonNumericTS_0",
@@ -17,7 +17,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2m28s"
+      "last_message": "4m55s"
     },
     {
       "name": "DbalConfigHistoryIngestion",
@@ -25,18 +25,18 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2.30s"
+      "last_message": "7.24s"
+    },
+    {
+      "name": "ENSSendMail_0",
+      "description": "",
+      "created": "2026-10-09 02:21:52",
+      "messages": "0",
+      "size": "0 B",
+      "last_message": "5h29m50s"
     },
     {
       "name": "vpc-ml-worker-stream",
-      "description": "",
-      "created": "2026-10-09 02:21:53",
-      "messages": "0",
-      "size": "0 B",
-      "last_message": "never"
-    },
-    {
-      "name": "insights-engine-ext-issues-stream",
       "description": "",
       "created": "2026-10-09 02:21:53",
       "messages": "0",
@@ -49,7 +49,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "19d18h5m16s"
+      "last_message": "28d12h42m43s"
     },
     {
       "name": "IPFIX-COLLECTOR-1",
@@ -57,7 +57,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "13.59s"
+      "last_message": "1m40s"
     },
     {
       "name": "K8sCollectorHealth_0",
@@ -97,7 +97,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "34d10h15m32s"
+      "last_message": "43d4h52m59s"
     },
     {
       "name": "MigrationStatus",
@@ -105,7 +105,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "34d10h13m40s"
+      "last_message": "43d4h51m7s"
     },
     {
       "name": "OnboardingStatus",
@@ -113,7 +113,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "19d18h6m9s"
+      "last_message": "28d12h43m36s"
     },
     {
       "name": "PCConfigSnapshot_0",
@@ -121,7 +121,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2m28s"
+      "last_message": "4m55s"
     },
     {
       "name": "PCConfig_0",
@@ -129,15 +129,15 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2.30s"
+      "last_message": "7.25s"
     },
     {
-      "name": "custom_metrics_job_latest_stream",
+      "name": "insights-engine-ext-issues-stream",
       "description": "",
-      "created": "2026-10-09 02:21:52",
+      "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "1m45s"
+      "last_message": "never"
     },
     {
       "name": "PCHistoricalMetrics_0",
@@ -145,7 +145,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2m28s"
+      "last_message": "4m55s"
     },
     {
       "name": "ConfigUnordered_0",
@@ -164,12 +164,12 @@
       "last_message": "never"
     },
     {
-      "name": "ExporterMetricsStream",
+      "name": "custom_metrics_job_latest_stream",
       "description": "",
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "never"
+      "last_message": "9m13s"
     },
     {
       "name": "SignalsIngestion",
@@ -177,7 +177,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "2m17s"
+      "last_message": "1d12h29m44s"
     },
     {
       "name": "TalosJobStream",
@@ -185,7 +185,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "8m23s"
+      "last_message": "18h1m7s"
     },
     {
       "name": "TriggerNotification",
@@ -201,7 +201,7 @@
       "created": "2026-10-09 02:21:53",
       "messages": "0",
       "size": "0 B",
-      "last_message": "1m21s"
+      "last_message": "19.58s"
     },
     {
       "name": "VCMetrics_0",
@@ -209,7 +209,7 @@
       "created": "2026-10-09 02:21:54",
       "messages": "0",
       "size": "0 B",
-      "last_message": "7.60s"
+      "last_message": "48.77s"
     },
     {
       "name": "batch_api_service_landing",
@@ -233,7 +233,7 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "27m20s"
+      "last_message": "19h4m47s"
     },
     {
       "name": "cg-epsilon-request-stream",
@@ -241,7 +241,7 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "7h19m28s"
+      "last_message": "1h55m59s"
     },
     {
       "name": "cg-epsilon-response-stream",
@@ -249,7 +249,7 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "7h19m18s"
+      "last_message": "1h55m55s"
     },
     {
       "name": "cg-user-action-stream",
@@ -257,7 +257,7 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "38d8h11m30s"
+      "last_message": "47d2h48m57s"
     },
     {
       "name": "custom_metrics_job_backflow_stream",
@@ -265,7 +265,7 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "8h5m50s"
+      "last_message": "2h43m13s"
     },
     {
       "name": "custom_metrics_job_callback_stream",
@@ -273,32 +273,32 @@
       "created": "2026-10-09 02:21:52",
       "messages": "0",
       "size": "0 B",
-      "last_message": "1m41s"
-    },
-    {
-      "name": "ENSSendMail_0",
-      "description": "",
-      "created": "2026-10-09 02:21:52",
-      "messages": "4",
-      "size": "3.0 KiB",
-      "last_message": "10h52m40s"
+      "last_message": "9m8s"
     },
     {
       "name": "EpsilonJobStream",
       "description": "",
       "created": "2026-10-09 02:24:01",
-      "messages": "25",
-      "size": "70 KiB",
-      "last_message": "7h18m45s"
+      "messages": "29",
+      "size": "81 KiB",
+      "last_message": "1h46m10s"
     },
     {
       "name": "PCConfig_CDC_0",
       "description": "",
       "created": "2026-10-09 02:21:53",
-      "messages": "27,000",
-      "size": "129 MiB",
-      "last_message": "2.30s"
+      "messages": "24,553",
+      "size": "29 MiB",
+      "last_message": "7.30s"
+    },
+    {
+      "name": "ExporterMetricsStream",
+      "description": "",
+      "created": "2026-10-09 02:21:52",
+      "messages": "48,666",
+      "size": "768 MiB",
+      "last_message": "2m39s"
     }
   ],
-  "raw_output": "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e\n\u2502                                                                              Streams                                                                             \u2502\n\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n\u2502 Name                                 \u2502 Description                                                     \u2502 Created             \u2502 Messages \u2502 Size    \u2502 Last Message \u2502\n\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n\u2502 PCMetrics_0                          \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 8.24s        \u2502\n\u2502 PCNonNumericTS_0                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2m28s        \u2502\n\u2502 DbalConfigHistoryIngestion           \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 2.30s        \u2502\n\u2502 vpc-ml-worker-stream                 \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 insights-engine-ext-issues-stream    \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 PostHistoricalMetricsMigrationStatus \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 19d18h5m16s  \u2502\n\u2502 IPFIX-COLLECTOR-1                    \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 13.59s       \u2502\n\u2502 K8sCollectorHealth_0                 \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 K8sConfig_0                          \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 K8sMetrics_0                         \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 MSSQL_0                              \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 MigrationNotification                \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 34d10h15m32s \u2502\n\u2502 MigrationStatus                      \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 34d10h13m40s \u2502\n\u2502 OnboardingStatus                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 19d18h6m9s   \u2502\n\u2502 PCConfigSnapshot_0                   \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2m28s        \u2502\n\u2502 PCConfig_0                           \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2.30s        \u2502\n\u2502 custom_metrics_job_latest_stream     \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 1m45s        \u2502\n\u2502 PCHistoricalMetrics_0                \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2m28s        \u2502\n\u2502 ConfigUnordered_0                    \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 ClusterUsage                         \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 ExporterMetricsStream                \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 SignalsIngestion                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2m17s        \u2502\n\u2502 TalosJobStream                       \u2502 Async job stream for ncm-talos producer -> ncm-icarus consumer. \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 8m23s        \u2502\n\u2502 TriggerNotification                  \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 VCConfig_0                           \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 1m21s        \u2502\n\u2502 VCMetrics_0                          \u2502                                                                 \u2502 2026-10-09 02:21:54 \u2502 0        \u2502 0 B     \u2502 7.60s        \u2502\n\u2502 batch_api_service_landing            \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 batch_api_service_processing         \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 cg-daily-job-stream                  \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 27m20s       \u2502\n\u2502 cg-epsilon-request-stream            \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 7h19m28s     \u2502\n\u2502 cg-epsilon-response-stream           \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 7h19m18s     \u2502\n\u2502 cg-user-action-stream                \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 38d8h11m30s  \u2502\n\u2502 custom_metrics_job_backflow_stream   \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 8h5m50s      \u2502\n\u2502 custom_metrics_job_callback_stream   \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 1m41s        \u2502\n\u2502 ENSSendMail_0                        \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 4        \u2502 3.0 KiB \u2502 10h52m40s    \u2502\n\u2502 EpsilonJobStream                     \u2502                                                                 \u2502 2026-10-09 02:24:01 \u2502 25       \u2502 70 KiB  \u2502 7h18m45s     \u2502\n\u2502 PCConfig_CDC_0                       \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 27,000   \u2502 129 MiB \u2502 2.30s        \u2502\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\n\n\n"
+  "raw_output": "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e\n\u2502                                                                              Streams                                                                             \u2502\n\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n\u2502 Name                                 \u2502 Description                                                     \u2502 Created             \u2502 Messages \u2502 Size    \u2502 Last Message \u2502\n\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n\u2502 PCMetrics_0                          \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 2m39s        \u2502\n\u2502 PCNonNumericTS_0                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 4m55s        \u2502\n\u2502 DbalConfigHistoryIngestion           \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 7.24s        \u2502\n\u2502 ENSSendMail_0                        \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 5h29m50s     \u2502\n\u2502 vpc-ml-worker-stream                 \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 PostHistoricalMetricsMigrationStatus \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 28d12h42m43s \u2502\n\u2502 IPFIX-COLLECTOR-1                    \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 1m40s        \u2502\n\u2502 K8sCollectorHealth_0                 \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 K8sConfig_0                          \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 K8sMetrics_0                         \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 MSSQL_0                              \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 MigrationNotification                \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 43d4h52m59s  \u2502\n\u2502 MigrationStatus                      \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 43d4h51m7s   \u2502\n\u2502 OnboardingStatus                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 28d12h43m36s \u2502\n\u2502 PCConfigSnapshot_0                   \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 4m55s        \u2502\n\u2502 PCConfig_0                           \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 7.25s        \u2502\n\u2502 insights-engine-ext-issues-stream    \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 PCHistoricalMetrics_0                \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 4m55s        \u2502\n\u2502 ConfigUnordered_0                    \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 ClusterUsage                         \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 custom_metrics_job_latest_stream     \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 9m13s        \u2502\n\u2502 SignalsIngestion                     \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 1d12h29m44s  \u2502\n\u2502 TalosJobStream                       \u2502 Async job stream for ncm-talos producer -> ncm-icarus consumer. \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 18h1m7s      \u2502\n\u2502 TriggerNotification                  \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 VCConfig_0                           \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 0        \u2502 0 B     \u2502 19.58s       \u2502\n\u2502 VCMetrics_0                          \u2502                                                                 \u2502 2026-10-09 02:21:54 \u2502 0        \u2502 0 B     \u2502 48.77s       \u2502\n\u2502 batch_api_service_landing            \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 batch_api_service_processing         \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 never        \u2502\n\u2502 cg-daily-job-stream                  \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 19h4m47s     \u2502\n\u2502 cg-epsilon-request-stream            \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 1h55m59s     \u2502\n\u2502 cg-epsilon-response-stream           \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 1h55m55s     \u2502\n\u2502 cg-user-action-stream                \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 47d2h48m57s  \u2502\n\u2502 custom_metrics_job_backflow_stream   \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 2h43m13s     \u2502\n\u2502 custom_metrics_job_callback_stream   \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 0        \u2502 0 B     \u2502 9m8s         \u2502\n\u2502 EpsilonJobStream                     \u2502                                                                 \u2502 2026-10-09 02:24:01 \u2502 29       \u2502 81 KiB  \u2502 1h46m10s     \u2502\n\u2502 PCConfig_CDC_0                       \u2502                                                                 \u2502 2026-10-09 02:21:53 \u2502 24,553   \u2502 29 MiB  \u2502 7.30s        \u2502\n\u2502 ExporterMetricsStream                \u2502                                                                 \u2502 2026-10-09 02:21:52 \u2502 48,666   \u2502 768 MiB \u2502 2m39s        \u2502\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\n\n\n"
 }

@@ -82,7 +82,7 @@
     /* Suggestions table */
     #irc-suggestions-wrap { margin-top: 0.9rem; }
     #irc-suggestions-wrap .table-wrap { border-radius: 10px; border: 1px solid #e5e7eb; overflow: hidden; }
-    #irc-suggestions-wrap table { min-width: 780px; }
+    #irc-suggestions-wrap table { min-width: 980px; }
     #irc-suggestions-wrap th { background: #f1f5fd; font-size: 0.76rem; }
     #irc-suggestions-wrap td { font-size: 0.82rem; padding: 0.45rem 0.5rem; vertical-align: middle; }
     .irc-row-feasible  { background: #fff; }
@@ -95,6 +95,12 @@
     .irc-badge-ok    { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#dcfce7; color:#15803d; }
     .irc-badge-warn  { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#fef9c3; color:#92400e; }
     .irc-badge-no    { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#fee2e2; color:#991b1b; }
+    .irc-badge-cpu-high { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#fee2e2; color:#991b1b; }
+    .irc-badge-cpu-med  { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#ffedd5; color:#9a3412; }
+    .irc-badge-cpu-low  { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#dcfce7; color:#15803d; }
+    .irc-badge-cpu-na   { display:inline-block; border-radius:999px; padding:0.1rem 0.55rem; font-size:0.75rem; font-weight:700; background:#f3f4f6; color:#6b7280; }
+    .irc-cpu-cell { max-width: 220px; line-height: 1.35; }
+    .irc-cpu-detail { display:block; margin-top:0.15rem; font-size:0.72rem; font-weight:500; color:#6b7280; }
     .irc-tag { display:inline-block; background:#f1f5f9; border:1px solid #e2e8f0; border-radius:6px; padding:0.1rem 0.4rem; font-size:0.78rem; font-family:ui-monospace,monospace; }
     .irc-check-cell input[type=radio] { width:16px; height:16px; cursor:pointer; }
     #irc-empty-msg { color:#6b7280; font-size:0.88rem; padding:0.6rem 0; }
@@ -365,7 +371,7 @@
           <div class="grid">
             <div>
               <label for="pc-ip">Prism Element[PE] IP</label>
-              <input id="pc-ip" type="text" value="10.122.44.216" required />
+              <input id="pc-ip" type="text" value="10.122.45.28" required />
             </div>
             <div>
               <label for="username">Username</label>
@@ -459,6 +465,10 @@
           <p class="help" style="margin-bottom: 0.75rem;">
             Specify a target throughput and see which pipeline configurations can achieve it.
             Checking a row instantly syncs all dropdowns on this page.
+            <strong>Live mode</strong> is SSH-bound: measured ~<strong>5/sec</strong> with
+            <code>randomized_mesh</code>@50 threads / duration=0, and ~0.3/sec with
+            <code>fan_out</code>+1:1. Asking 17+/sec in live will show a large rate gap.
+            Use <strong>Mock</strong> for tens–hundreds of flows/sec.
           </p>
 
           <!-- ── Selectors row ──────────────────────────────────────────── -->
@@ -466,14 +476,13 @@
             <div>
               <label for="irc-count-preset">Count</label>
               <select id="irc-count-preset">
-                <option value="">— choose —</option>
-                <option value="50">50</option>
+                <option value="67">67</option>
                 <option value="100">100</option>
                 <option value="250">250</option>
                 <option value="500">500</option>
                 <option value="1000">1,000</option>
                 <option value="2500">2,500</option>
-                <option value="5000">5,000</option>
+                <option value="4000">4,000</option>
                 <option value="10000">10,000</option>
                 <option value="custom">Custom…</option>
               </select>
@@ -507,6 +516,11 @@
                 <span class="irc-badge-ok">✓ Feasible</span>&nbsp;
                 <span class="irc-badge-warn">⚡ Needs more threads</span>&nbsp;
                 <span class="irc-badge-no">✗ Not achievable in this mode</span>
+                &nbsp;·&nbsp;
+                <span class="irc-badge-cpu-high">CPU High</span>&nbsp;
+                <span class="irc-badge-cpu-med">CPU Med</span>&nbsp;
+                <span class="irc-badge-cpu-low">CPU Low</span>&nbsp;
+                <span class="irc-badge-cpu-na">CPU N/A</span>
               </span>
             </div>
             <div id="irc-empty-msg" style="display:none;">No configurations match this rate. Try a lower count or longer period.</div>
@@ -524,6 +538,7 @@
                     <th>Threads</th>
                     <th>Rate cap</th>
                     <th>Feasibility</th>
+                    <th title="Guest VM CPU risk for live python clients/servers. Mock injects on the hypervisor.">CPU warning</th>
                   </tr>
                 </thead>
                 <tbody id="irc-tbody"></tbody>
@@ -634,8 +649,8 @@
             </div>
             <div id="flow-duration-group" style="grid-column: 1 / -1;">
               <label for="flow-duration">Flow Duration (seconds)</label>
-              <input id="flow-duration" type="number" min="1" max="3600" value="30" />
-              <div class="help">How long each TCP/UDP connection stays active sending data. TCP writes continuously, UDP sends one datagram every 10ms.</div>
+              <input id="flow-duration" type="number" min="0" max="3600" value="0" />
+              <div class="help">How long each TCP/UDP connection stays active sending data. <code>0</code> = one write then close. TCP writes continuously while open; UDP sends one datagram every 10ms.</div>
             </div>
             <div id="keepalive-interval-group" style="grid-column: 1 / -1;" hidden>
               <label for="keepalive-interval">Keep-Alive Interval (seconds)</label>
@@ -649,12 +664,12 @@
             </div>
             <div id="loop-count-group" style="grid-column: 1 / -1;" hidden>
               <label for="loop-count">Loop count</label>
-              <input id="loop-count" type="number" min="2" max="1000" value="5" />
+              <input id="loop-count" type="number" min="2" max="1000" value="60" />
               <div class="help">Total number of full inject+inspect cycles. Each loop injects all flows fresh then waits.</div>
             </div>
             <div id="loop-interval-group" style="grid-column: 1 / -1;" hidden>
               <label for="loop-interval">Gap between loops (seconds)</label>
-              <input id="loop-interval" type="number" min="5" max="86400" value="60" />
+              <input id="loop-interval" type="number" min="0" max="86400" value="1" />
               <div class="help">Wait time between successive injection rounds. Flows expire after the conntrack timeout; set gap ≥ timeout for clean rounds.</div>
             </div>
             <div style="grid-column: 1 / -1;">
@@ -1013,11 +1028,31 @@
 
   <script>
     // ─── Injection-rate constants ─────────────────────────────────────────────
-    // Conservative throughput estimates per worker thread.
-    // Mock mode: kernel conntrack via batched SSH → ~50 flows/sec/thread.
-    // Live mode: real TCP/UDP via SSH → ~5 flows/sec/thread.
+    // Mock: conntrack inject via batched SSH ≈ linear with threads.
     const MOCK_TPT = 50;   // flows per second per thread (mock)
-    const LIVE_TPT = 5;    // flows per second per thread (live)
+    // Live calibration (Dec 2026 runs, duration=0):
+    //   fan_out+1:1 → ~0.3–0.4/sec (1-wide batches)
+    //   randomized_mesh @50 threads, 557 VMs → ~5/sec sustained (17 asked was unreachable)
+    // Bottlenecks: per-batch SSH to new VMs, dest_port_lock, CLIENT_LOCKS, sleep(1) server ready,
+    // wait_pid 1s poll. Rate ≈ (threads * packing) / LIVE_SEC_PER_FLOW.
+    const LIVE_SEC_PER_FLOW = 10; // calibrated so mesh@50 ≈ 5/sec, not the old optimistic 2.5s
+    const LIVE_TPT = 1 / LIVE_SEC_PER_FLOW; // ~0.1/sec if only 1 concurrent flow
+    const LIVE_PACKING = {
+      sequential: 0.02,          // always 1-wide
+      same_vm: 0.25,
+      unique_vms: 0.35,
+      fan_out: 0.04,             // unique-dst → often 1-wide with 1:1
+      fan_in: 0.1,
+      spread: 0.5,               // VM reuse + SSH locks cut effective concurrency
+      first_to_all: 0.15,
+      all_to_first: 0.15,
+      randomized_mesh: 0.5,      // 50 * 0.5 / 10 ≈ 2.5–5/sec class
+      client_server_pair: 0.4,
+      port_scan_burst: 0.3,
+      nn: 0.5,
+    };
+    // Hard ceiling: live has not sustained above this in practice without code changes
+    const LIVE_HARD_CEILING = 8;
     // ─────────────────────────────────────────────────────────────────────────
 
     const MODES = {
@@ -1166,6 +1201,104 @@
     }
 
     /**
+     * Guest-VM CPU risk for a recommendation row.
+     * Live TCP clients busy-loop (~100% of 1 vCPU per concurrent client process).
+     * Modes that reuse VMs (mesh/hub/same_vm) can stack several python processes on one guest.
+     * Mock mode injects on the hypervisor — no guest CPU from traffic generators.
+     */
+    function ircCpuWarning(cfg) {
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      if (!isLive) {
+        return {
+          level: "na",
+          short: "N/A",
+          detail: "Mock injects on hypervisor — no guest python",
+        };
+      }
+
+      const tcpHeavy = cfg.proto === "tcp" || cfg.proto === "both";
+      const threads = cfg._threads || (MODES[cfg.pMode] || {}).threadCount || 1;
+      // Hub / intentional reuse: many concurrent flows share one VM
+      const hubModes = {
+        fan_out: 1, fan_in: 1, first_to_all: 1, all_to_first: 1,
+        port_scan_burst: 1, same_vm: 1,
+      };
+      // Chaos / unrestricted reuse across the inventory
+      const stackModes = { randomized_mesh: 1, spread: 1, nn: 1, client_server_pair: 1 };
+      // At most one concurrent flow role per VM
+      const safeModes = { unique_vms: 1, sequential: 1 };
+
+      var level, short, detail;
+      if (hubModes[cfg.pMode] || (stackModes[cfg.pMode] && threads >= 10)) {
+        if (tcpHeavy) {
+          level = "high"; short = "High";
+          detail = "TCP ≈1 core/client; mode stacks processes on same VM";
+        } else {
+          level = "med"; short = "Medium";
+          detail = "UDP paced (10ms); hub/mesh can still stack clients";
+        }
+      } else if (stackModes[cfg.pMode]) {
+        if (tcpHeavy) {
+          level = "high"; short = "High";
+          detail = "TCP busy-loop; VM reuse can put 2+ pythons on one guest";
+        } else {
+          level = "med"; short = "Medium";
+          detail = "UDP paced; still possible multi-proc per VM";
+        }
+      } else if (safeModes[cfg.pMode]) {
+        if (tcpHeavy) {
+          level = "med"; short = "Medium";
+          detail = "Limited stacking, but each TCP client still ≈1 core";
+        } else {
+          level = "low"; short = "Low";
+          detail = "UDP paced + no concurrent VM reuse";
+        }
+      } else if (tcpHeavy) {
+        level = "high"; short = "High";
+        detail = "TCP client busy-loops for the full flow duration";
+      } else {
+        level = "low"; short = "Low";
+        detail = "UDP paced (~100 pkt/s per client)";
+      }
+
+      if ((cfg.persist === "keepalive" || cfg.persist === "duration") && level !== "na") {
+        detail += "; sustained modes keep load for longer";
+      }
+
+      return { level: level, short: short, detail: detail };
+    }
+
+    function ircCpuBadgeHtml(cpu) {
+      const cls = cpu.level === "high" ? "irc-badge-cpu-high"
+                : cpu.level === "med"  ? "irc-badge-cpu-med"
+                : cpu.level === "low"  ? "irc-badge-cpu-low"
+                : "irc-badge-cpu-na";
+      return "<span class='" + cls + "' title='" + esc(cpu.detail) + "'>" + esc(cpu.short) + "</span>" +
+             "<span class='irc-cpu-detail'>" + esc(cpu.detail) + "</span>";
+    }
+
+    /**
+     * Estimated sustainable flow-start rate for a parallel mode + thread count.
+     * Live uses packing × threads / SSH-seconds; mock uses threads × MOCK_TPT.
+     */
+    function estimateAchievableRate(pMode, threads) {
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      const thr = Math.max(1, threads || 1);
+      if (!isLive) {
+        const t = pMode === "sequential" ? 1 : thr;
+        return t * MOCK_TPT;
+      }
+      if (pMode === "sequential") return Math.min(LIVE_HARD_CEILING, 1 / LIVE_SEC_PER_FLOW);
+      const packing = LIVE_PACKING[pMode] != null ? LIVE_PACKING[pMode] : 0.35;
+      const concurrent = Math.max(1, Math.min(thr, Math.round(thr * packing)));
+      // Hub modes under typical 1:1 rarely exceed a handful of concurrent flows
+      const capped = (pMode === "fan_out" || pMode === "fan_in")
+        ? Math.min(concurrent, 3)
+        : concurrent;
+      return Math.min(LIVE_HARD_CEILING, capped / LIVE_SEC_PER_FLOW);
+    }
+
+    /**
      * Score and annotate every CONFIG_LIBRARY entry for the given target rate.
      * Returns sorted array with feasibility metadata added.
      *
@@ -1175,30 +1308,48 @@
      *   "no"       — sequential mode or target mathematically unreachable
      */
     function ircComputeSuggestions(targetPerSec) {
-      const tpt = tptForMode();
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
       return CONFIG_LIBRARY.map(function (cfg) {
         const modeInfo   = MODES[cfg.pMode] || {};
         const isSeq      = cfg.pMode === "sequential";
         const defThreads = modeInfo.threadCount || 1;
-        const defRate    = defThreads * tpt;
-        // Minimum threads required (capped at 10 000 for display)
-        const minThreads = Math.min(10000, Math.ceil(targetPerSec / tpt));
+        const defRate    = estimateAchievableRate(cfg.pMode, defThreads);
 
-        var tier, threads, achievable;
+        // Search for min threads to hit target (live packing is non-linear; cap search)
+        var minThreads = defThreads;
+        var achievable = defRate;
+        if (targetPerSec && defRate < targetPerSec && !isSeq) {
+          minThreads = defThreads;
+          for (var t = defThreads; t <= 500; t++) {
+            const r = estimateAchievableRate(cfg.pMode, t);
+            minThreads = t;
+            achievable = r;
+            if (r >= targetPerSec) break;
+          }
+        }
+
+        var tier, threads;
         if (!targetPerSec) {
           tier = "ok"; threads = defThreads; achievable = defRate;
         } else if (defRate >= targetPerSec) {
           tier = "ok"; threads = defThreads; achievable = defRate;
-        } else if (!isSeq) {
-          tier = "marginal"; threads = minThreads; achievable = minThreads * tpt;
+        } else if (!isSeq && achievable >= targetPerSec) {
+          tier = "marginal"; threads = minThreads;
         } else {
-          tier = "no"; threads = 1; achievable = tpt;
+          tier = "no";
+          threads = isSeq ? 1 : minThreads;
+          achievable = estimateAchievableRate(cfg.pMode, threads);
+        }
+
+        // Live: mark clearly when target is above realistic live ceiling (~20/sec packed)
+        if (isLive && targetPerSec > 20 && tier !== "no") {
+          // Keep score but feasibility will usually already be "no" with new model
         }
 
         return Object.assign({}, cfg, {
           _tier:         tier,
           _threads:      threads,
-          _achievable:   achievable,
+          _achievable:   Math.round(achievable * 10) / 10,
           _minThreads:   minThreads,
           _defThreads:   defThreads,
         });
@@ -1216,7 +1367,6 @@
       const empty = document.getElementById("irc-empty-msg");
       const wrap  = document.getElementById("irc-suggestions-wrap");
       const title = document.getElementById("irc-table-title");
-      const tpt   = tptForMode();
 
       if (!targetPerSec) {
         wrap.style.display  = "none";
@@ -1239,10 +1389,11 @@
           ? "<span class='irc-badge-ok'>✓ Feasible</span>"
           : s._tier === "marginal"
           ? "<span class='irc-badge-warn'>⚡ +" + (s._minThreads - s._defThreads) + " threads</span>"
-          : "<span class='irc-badge-no'>✗ Max " + fmtN(s._defThreads * tpt) + "/sec</span>";
+          : "<span class='irc-badge-no'>✗ Max ~" + s._achievable + "/sec</span>";
 
         const checked = s.id === _ircSelectedId ? "checked" : "";
         const selClass = s.id === _ircSelectedId ? " irc-row-selected" : "";
+        const cpu = ircCpuWarning(s);
 
         const tr = document.createElement("tr");
         tr.className = rowClass + selClass;
@@ -1261,7 +1412,8 @@
             (s._tier === "marginal" ? " <span style='color:#92400e;font-size:0.75rem;'>(default " + s._defThreads + ")</span>" : "") +
           "</td>" +
           "<td>" + fmtN(s._achievable) + "/sec</td>" +
-          "<td>" + badge + "</td>";
+          "<td>" + badge + "</td>" +
+          "<td class='irc-cpu-cell'>" + ircCpuBadgeHtml(cpu) + "</td>";
         tbody.appendChild(tr);
       });
 
@@ -1961,7 +2113,7 @@
       return Math.round(parseFloat(preset) || 0);
     }
 
-    /** Per-thread throughput estimate for the current traffic mode. */
+    /** Per-thread throughput estimate for the current traffic mode (mock-style). */
     function tptForMode() {
       const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
       return isLive ? LIVE_TPT : MOCK_TPT;
@@ -1976,11 +2128,11 @@
      */
     function applyRateCascade() {
       const targetRate = getTargetRate();
-      const tpt        = tptForMode();
       const modeEl     = document.getElementById("parallel-mode");
       const rateEl     = document.getElementById("inject-rate-preset");
       const helpEl     = document.getElementById("rate-feasibility-help");
       const threadCount = parseInt(document.getElementById("thread-count").value) || 1;
+      const isLive     = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
 
       // ── Dim/disable parallel-mode options that can't reach the target rate ─
       Array.from(modeEl.options).forEach(function (opt) {
@@ -1990,14 +2142,13 @@
           opt.title    = "";
           return;
         }
-        const isSeq     = opt.value === "sequential";
-        const maxThread = isSeq ? 1 : 10000;      // sequential is always 1-thread
-        const maxRate   = maxThread * tpt;
+        const maxThread = opt.value === "sequential" ? 1 : (isLive ? 200 : 10000);
+        const maxRate   = estimateAchievableRate(opt.value, maxThread);
         const feasible  = maxRate >= targetRate;
         opt.disabled    = !feasible;
         opt.title       = feasible
           ? ""
-          : opt.value + " is limited to ~" + fmtN(maxRate) + " flows/sec (need " + fmtN(targetRate) + "/sec)";
+          : opt.value + " is limited to ~" + maxRate.toFixed(1) + " flows/sec (need " + fmtN(targetRate) + "/sec)";
       });
 
       // ── If the currently selected mode is now disabled, switch to the first OK one ─
@@ -2022,25 +2173,34 @@
         helpEl.innerHTML = "";
         return;
       }
-      const effThreads    = (currentMode === "sequential") ? 1 : Math.max(1, threadCount);
-      const achievable    = effThreads * tpt;
-      const minNeeded     = Math.ceil(targetRate / tpt);
-      const modeLabel     = tptForMode() === LIVE_TPT ? "live" : "mock";
+      const effThreads = (currentMode === "sequential") ? 1 : Math.max(1, threadCount);
+      const achievable = estimateAchievableRate(currentMode, effThreads);
+      const modeLabel  = isLive ? "live" : "mock";
+      let minNeeded = effThreads;
+      if (achievable < targetRate && currentMode !== "sequential") {
+        for (var t = effThreads; t <= (isLive ? 200 : 10000); t++) {
+          minNeeded = t;
+          if (estimateAchievableRate(currentMode, t) >= targetRate) break;
+        }
+      }
 
       if (achievable >= targetRate) {
         helpEl.innerHTML =
           "<span class='rate-feasible'>" +
           fmtN(effThreads) + " thread" + (effThreads !== 1 ? "s" : "") +
-          " → ~" + fmtN(achievable) + " flows/sec in " + modeLabel + " mode" +
+          " → ~" + achievable.toFixed(1) + " flows/sec in " + modeLabel + " mode" +
           (switchedMode ? " (mode auto-switched)" : "") +
           "</span>";
       } else {
+        const canReach = estimateAchievableRate(currentMode, minNeeded) >= targetRate;
         helpEl.innerHTML =
           "<span class='rate-warn-txt'>" +
           fmtN(effThreads) + " thread" + (effThreads !== 1 ? "s" : "") +
-          " → ~" + fmtN(achievable) + " flows/sec — need at least " +
-          fmtN(minNeeded) + " threads in " + modeLabel + " mode to reach " +
-          fmtN(targetRate) + "/sec" +
+          " → ~" + achievable.toFixed(1) + " flows/sec" +
+          (canReach
+            ? " — need at least " + fmtN(minNeeded) + " threads in " + modeLabel + " mode to reach " + fmtN(targetRate) + "/sec"
+            : " — " + currentMode + " cannot reach " + fmtN(targetRate) + "/sec in " + modeLabel +
+              " (est. ceiling ~" + estimateAchievableRate(currentMode, isLive ? 200 : 10000).toFixed(1) + "/sec). Use Mock or a denser mode.") +
           "</span>";
       }
     }
@@ -2170,7 +2330,8 @@
       const trafficMode    = document.querySelector('input[name="traffic-mode"]:checked').value;
       const timeout        = parseFloat(document.getElementById("timeout").value) || 10;
       const persistence    = document.getElementById("persistence-mode").value;
-      const flowDuration   = parseFloat(document.getElementById("flow-duration").value) || 30;
+      const flowDurationRaw = parseFloat(document.getElementById("flow-duration").value);
+      const flowDuration   = Number.isFinite(flowDurationRaw) ? Math.max(0, flowDurationRaw) : 30;
       const keepaliveIntvl = parseFloat(document.getElementById("keepalive-interval").value) || 60;
       const durationLimit  = parseFloat(document.getElementById("duration-limit").value) || 3600;
       const loopCount      = Math.max(1, parseInt(document.getElementById("loop-count").value) || 1);
@@ -2182,7 +2343,8 @@
       let estSecs;
       if (persistence === "recurring") {
         // each loop: injection time + gap (except last loop has no gap)
-        const oneLoopInject = Math.ceil(totalFlows / threads) * (trafficMode === "live" ? flowDuration : 0.01);
+        const perFlowLive = trafficMode === "live" ? Math.max(flowDuration, 0.05) : 0.01;
+        const oneLoopInject = Math.ceil(totalFlows / threads) * perFlowLive;
         estSecs = loopCount * oneLoopInject + (loopCount - 1) * loopInterval;
       } else if (trafficMode === "live") {
         if (persistence === "keepalive") {
@@ -2190,8 +2352,8 @@
         } else if (persistence === "duration") {
           estSecs = durationLimit;
         } else {
-          // oneshot: flows run for flowDuration, batched by threads
-          estSecs = Math.ceil(totalFlows / threads) * flowDuration;
+          // oneshot: flows run for flowDuration (0 ≈ one write), batched by threads
+          estSecs = Math.ceil(totalFlows / threads) * Math.max(flowDuration, 0.05);
         }
       } else {
         // Mock/conntrack: ~10 ms per flow injection, batched
@@ -2208,12 +2370,10 @@
 
       // Rate chip: show configured rate vs. achievable, highlight mismatches
       const targetRate  = getTargetRate();
-      const tpt         = tptForMode();
       const effThreads  = (currentMode === "sequential") ? 1 : Math.max(1, threads);
-      const achievable  = effThreads * tpt;
+      const achievable  = estimateAchievableRate(currentMode, effThreads);
       if (!targetRate) {
-        const unlimitedEff = fmtN(achievable) + "/sec est.";
-        elRate.textContent = unlimitedEff;
+        elRate.textContent = achievable.toFixed(1) + "/sec est.";
         elRate.className   = "fxb-chip-val";
       } else {
         const rateTxt = fmtN(targetRate) + "/sec";
@@ -2226,9 +2386,10 @@
         }
       }
 
-      // Recalculate estimated time using rate when set
+      // Recalculate estimated time using min(asked rate, achievable) when set
       if (targetRate > 0 && estSecs !== Infinity) {
-        const rateBasedSecs = displayFlows / targetRate;
+        const effectiveRate = Math.min(targetRate, Math.max(achievable, 0.01));
+        const rateBasedSecs = displayFlows / effectiveRate;
         chip(elTime, fmtDuration(rateBasedSecs), rateBasedSecs > 3600);
       }
 
@@ -2248,8 +2409,8 @@
         const waveApprox = currentMode === "nn" ? "~" : "";
         parts.push(threads + "-thread parallelism → " + waveApprox + Math.ceil(wavesFloat) + " wave" + (Math.ceil(wavesFloat) !== 1 ? "s" : ""));
       }
-      if (trafficMode === "live" && persistence !== "keepalive" && persistence !== "recurring") {
-        parts.push(flowDuration + "s/flow duration");
+      if (trafficMode === "live") {
+        parts.push(flowDuration === 0 ? "1 write/flow (duration 0)" : (flowDuration + "s/flow duration"));
       }
       if (persistence === "recurring") {
         parts.push(loopCount + " loops × " + fmtN(totalFlows) + " flows");
@@ -2257,12 +2418,13 @@
       }
       // Rate info in detail line
       if (targetRate > 0) {
-        const rateBasedSecs = displayFlows / targetRate;
+        const effectiveRate = Math.min(targetRate, Math.max(achievable, 0.01));
+        const rateBasedSecs = displayFlows / effectiveRate;
         const feasible = achievable >= targetRate;
         parts.push(
-          fmtN(targetRate) + " flows/sec rate limit → " +
+          fmtN(targetRate) + " flows/sec asked · ~" + achievable.toFixed(1) + "/sec est. → " +
           fmtDuration(rateBasedSecs) +
-          (feasible ? "" : " (⚠ need " + Math.ceil(targetRate / tpt) + " threads)")
+          (feasible ? "" : " (⚠ not reachable in this live/mock + mode combo)")
         );
       }
       elDetail.innerHTML = '<span class="fxb-breakdown">' +
@@ -2302,13 +2464,13 @@
       const trafficMode = document.querySelector('input[name="traffic-mode"]:checked').value;
       
       document.getElementById("tcp-state-group").hidden = proto === "udp";
-      document.getElementById("flow-duration-group").hidden = trafficMode !== "live";
       showPortInputs("source");
       showPortInputs("dest");
       
       // Show/hide persistence mode fields
       const persistenceMode = document.getElementById("persistence-mode").value;
-      document.getElementById("flow-duration-group").hidden = persistenceMode !== "oneshot";
+      // Flow duration applies to every live persistence mode (oneshot, recurring, keepalive, duration)
+      document.getElementById("flow-duration-group").hidden = trafficMode !== "live";
       document.getElementById("keepalive-interval-group").hidden = !(persistenceMode === "keepalive" || persistenceMode === "duration");
       document.getElementById("duration-limit-group").hidden = persistenceMode !== "duration";
       document.getElementById("loop-count-group").hidden    = persistenceMode !== "recurring";
@@ -2381,7 +2543,9 @@
       }
       parts.push("--timeout " + String(document.getElementById("timeout").value || ""));
       if (trafficMode === "live") {
-        parts.push("--duration " + String(document.getElementById("flow-duration").value || "30"));
+        const durRaw = document.getElementById("flow-duration").value;
+        const durNum = durRaw === "" || durRaw == null ? 30 : Number(durRaw);
+        parts.push("--duration " + String(Number.isFinite(durNum) ? Math.max(0, durNum) : 30));
       }
       if (proto !== "udp") parts.push("--tcp_state " + shellQuote(document.getElementById("tcp-state").value.trim()));
       parts.push("--status " + shellQuote(document.getElementById("status").value.trim()));
@@ -2645,9 +2809,7 @@
           modeDescEl.style.borderLeftColor = "#f59e0b";
           modeDescEl.style.background = "#fffbeb";
         }
-        // Show/hide flow duration field (only for Live mode)
-        document.getElementById("flow-duration-group").hidden = !isLive;
-        previewCommand();
+        refreshForm();
       });
     });
 

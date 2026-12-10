@@ -9826,8 +9826,11 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
         else:
             summary["dest_ports"] = "default (80,443,53,123,5201)"
         
-        # Live mode: add duration (default 30 seconds)
-        duration = _ipfix_positive_int(payload.get("duration", 1), "duration", 1, 86400)
+        # Live mode: add duration (0 = one write then close; default 30 if omitted)
+        if payload.get("duration") is None or str(payload.get("duration")).strip() == "":
+            duration = 30
+        else:
+            duration = _ipfix_positive_int(payload.get("duration"), "duration", 0, 86400)
         cmd.extend(["--duration", str(duration)])
         summary["duration"] = duration
         
@@ -9912,7 +9915,7 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
 
     elif persistence_mode == "recurring":
         loop_count = _ipfix_positive_int(payload.get("loop_count"), "loop_count", 2, 1000)
-        loop_interval = _ipfix_positive_int(payload.get("loop_interval"), "loop_interval", 5, 86400)
+        loop_interval = _ipfix_positive_int(payload.get("loop_interval"), "loop_interval", 0, 86400)
         cmd.extend(["--loop-count", str(loop_count)])
         cmd.extend(["--loop-interval", str(loop_interval)])
         summary["loop_count"] = loop_count
@@ -10018,13 +10021,11 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                         "completed_batches": 0,
                         "successful_flows": 0, "failed_flows": 0,
                         "completed_flows": 0, "elapsed_sec": 0,
+                        "asked_rate_per_sec": float(summary.get("rate") or 0),
+                        "actual_rate_per_sec": 0.0,
                     }
                     _ipfix_start_ts = time.time()
-                    _ipfix_stat_re = re.compile(
-                        r"Built (\d+) flows|batches=(\d+)|"
-                        r"Batch \d+/\d+ done$|"
-                        r"-> \[SUCCESS|-> \[FAILED"
-                    )
+                    _live_flow_line_re = re.compile(r"^(TCP|UDP)\s+\S+:\S+\s+->\s+\S+:\d+")
                     while True:
                         # ── Non-blocking read with cancel polling ────────────
                         # readline() blocks indefinitely if the subprocess has
@@ -10046,11 +10047,24 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                             log_fh.flush()
                             # Track IPFIX progress in memory for live API response
                             ls = line.strip()
+                            # Drop leading ISO timestamp if present (log lines from script are bare;
+                            # app-written lines are timestamped — strip for matching).
+                            if len(ls) > 32 and ls[4] == "-" and "T" in ls[:25]:
+                                parts = ls.split(" ", 1)
+                                if len(parts) == 2:
+                                    ls = parts[1]
                             if "-> [SUCCESS" in ls:
                                 _ipfix_stats["successful_flows"] += 1
                                 _ipfix_stats["completed_flows"] += 1
                             elif "-> [FAILED" in ls:
                                 _ipfix_stats["failed_flows"] += 1
+                                _ipfix_stats["completed_flows"] += 1
+                            elif _live_flow_line_re.match(ls):
+                                # Live mode: each TCP/UDP start line is one flow
+                                if "error=" in ls:
+                                    _ipfix_stats["failed_flows"] += 1
+                                else:
+                                    _ipfix_stats["successful_flows"] += 1
                                 _ipfix_stats["completed_flows"] += 1
                             elif ls.endswith("done") and "Batch " in ls:
                                 _ipfix_stats["completed_batches"] += 1
@@ -10058,11 +10072,19 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                                 _m = re.search(r"Built (\d+) flows", ls)
                                 if _m:
                                     _ipfix_stats["total_flows"] = int(_m.group(1))
+                            elif ls.startswith("Plan:") and " flows" in ls:
+                                _m = re.search(r"Plan:\s+(\d+)\s+flows", ls)
+                                if _m and not _ipfix_stats["total_flows"]:
+                                    _ipfix_stats["total_flows"] = int(_m.group(1))
                             elif "batches=" in ls:
                                 _m = re.search(r"batches=(\d+)", ls)
                                 if _m:
                                     _ipfix_stats["total_batches"] = int(_m.group(1))
-                            _ipfix_stats["elapsed_sec"] = int(time.time() - _ipfix_start_ts)
+                            elapsed = max(0.001, time.time() - _ipfix_start_ts)
+                            _ipfix_stats["elapsed_sec"] = int(elapsed)
+                            _ipfix_stats["actual_rate_per_sec"] = round(
+                                _ipfix_stats["completed_flows"] / elapsed, 3
+                            )
                             with runs_lock:
                                 if run_id in runs:
                                     runs[run_id]["ipfix_live_stats"] = dict(_ipfix_stats)
@@ -11571,6 +11593,384 @@ def api_sc_jobs_recent():
     return jsonify({"ok": True, "jobs": rows})
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Data Platform Analyzer
+# ─────────────────────────────────────────────────────────────────────────────
+
+DP_PIPELINE_SCRIPT = Path(__file__).parent / "analyze_pipeline_flow.sh"
+DP_REQUEST_TRACKER_SCRIPT = Path(__file__).parent / "track_request.sh"
+DP_THROUGHPUT_SCRIPT = Path(__file__).parent / "hourly_throughput.sh"
+
+
+def _enqueue_data_platform_analyzer_run(payload: dict) -> str:
+    """Create and start a background data platform analyzer job."""
+    analysis_type = str(payload.get("analysis_type", "pipeline"))
+    run_id, log_path = _allocate_run_id_and_path(f"dp_{analysis_type}")
+    queued_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    cancel_ev = threading.Event()
+    pc_ip = str(payload.get("pc_ip") or "").strip()
+    
+    summary_init: dict[str, Any] = {
+        "pc_ip": pc_ip,
+        "fetch_fresh": bool(payload.get("fetch_fresh", False)),
+        "analysis_type": analysis_type,
+        "time_range": str(payload.get("time_range", "1h")),
+    }
+    
+    with runs_lock:
+        runs[run_id] = {
+            "status": "queued",
+            "log_path": str(log_path),
+            "error": "",
+            "pc_host": pc_ip,
+            "pc_host_key": _pc_host_key(pc_ip),
+            "queued_at": queued_at,
+            "cancel_event": cancel_ev,
+            "job_kind": "data_platform_analyzer",
+            "job_details": dict(payload),
+            "summary": dict(summary_init),
+        }
+
+    def _worker() -> None:
+        with runs_lock:
+            if run_id in runs:
+                runs[run_id]["status"] = "running"
+                runs[run_id]["running_started_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        
+        start_ts = dt.datetime.now(dt.timezone.utc)
+        exit_code = 1
+        proc: subprocess.Popen | None = None
+
+        try:
+            _fetch_fresh = bool(payload.get("fetch_fresh", False))
+            _pc_ip = str(payload.get("pc_ip") or "").strip()
+            _pc_user = str(payload.get("username") or "nutanix").strip()
+            _pc_pass = str(payload.get("password") or "")
+            _log_dir = str(payload.get("log_dir") or "").strip()
+            _time_range = str(payload.get("time_range", "1h"))
+            _request_uuid = str(payload.get("request_uuid") or "").strip()
+            
+            out_dir = RUN_LOG_DIR / run_id
+            out_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Use Python analysis script (much richer than bash)
+            python_script = Path(__file__).parent / "analyze_data_platform.py"
+            
+            if not python_script.is_file():
+                raise FileNotFoundError(f"Python analyzer not found: {python_script}")
+            
+            # Build command
+            cmd: list[str] = [sys.executable, str(python_script)]
+            
+            # Open log file for writing
+            with open(log_path, "w", encoding="utf-8") as log_fh:
+                # If fetching fresh logs
+                if _fetch_fresh:
+                    # Fetch logs from PC first
+                    logs_dir = out_dir / "logs"
+                    logs_dir.mkdir(exist_ok=True)
+                    
+                    log_fh.write(f"Fetching data platform logs from PC: {_pc_ip}\n")
+                    log_fh.flush()
+                    
+                    # Step 1: Fetch kubeconfig to shared kubeconfigs directory
+                    # (Same as network log analyzer)
+                    kubeconfig_path = KUBECONFIG_DIR / f"{_pc_ip}_kubeconfig"
+                    
+                    if kubeconfig_path.exists():
+                        log_fh.write(f"Using existing kubeconfig: {kubeconfig_path}\n")
+                    else:
+                        log_fh.write(f"Fetching kubeconfig from PC...\n")
+                        log_fh.flush()
+                        
+                        kc_cmd = [
+                            "sshpass", "-p", _pc_pass,
+                            "ssh",
+                            "-o", "StrictHostKeyChecking=no",
+                            "-o", "UserKnownHostsFile=/dev/null",
+                            "-o", "LogLevel=ERROR",
+                            "-o", "ConnectTimeout=10",
+                            f"{_pc_user}@{_pc_ip}",
+                            "--",
+                            "/usr/local/nutanix/cluster/bin/mspctl", "cls", "kubeconfig", "nc",
+                        ]
+                        
+                        with open(kubeconfig_path, "w") as kc_f:
+                            kc_result = subprocess.run(kc_cmd, stdout=kc_f, stderr=subprocess.PIPE, timeout=60, text=True)
+                        
+                        if kc_result.returncode != 0:
+                            log_fh.write(f"❌ Failed to fetch kubeconfig: {kc_result.stderr}\n")
+                            raise RuntimeError(f"Failed to fetch kubeconfig: {kc_result.stderr}")
+                        
+                        kc_size = kubeconfig_path.stat().st_size
+                        log_fh.write(f"✅ Kubeconfig saved: {kubeconfig_path} ({kc_size} bytes)\n")
+                    
+                    log_fh.flush()
+                    
+                    # Step 2: Fetch logs from fluentd pod using kubectl exec + kubectl cp
+                    # (Same approach as network log analyzer)
+                    fluentd_namespace = "ntnx-system"
+                    fluentd_pod = "fluentd-aggregator-0"
+                    fluentd_base = "/fluentd/data/logs"
+                    log_filename = "file.log.log"
+                    
+                    log_fh.write(f"Discovering log paths in fluentd pod: {fluentd_pod}\n")
+                    log_fh.flush()
+                    
+                    # Define component keywords to search for in fluentd
+                    # IMPORTANT: Use pod name only, NOT namespace.pod-name
+                    # Fluentd path structure: /fluentd/data/logs/kube.{namespace}.{pod-name}.{uid}.{container}.{node}/file.log.log
+                    components = [
+                        ("nats-0", "nats-0", "nats-0.log"),
+                        ("nats-1", "nats-1", "nats-1.log"),
+                        ("nats-2", "nats-2", "nats-2.log"),
+                        ("nutanix-infra-data-receiver", "nutanix-infra-data-receiver", "nutanix-infra-data-receiver.log"),
+                        ("ncm-data-processor", "ncm-data-processor", "ncm-data-processor.log"),
+                        ("dcis", "dcis", "dcis.log"),
+                        ("idf-statefulset", "idf-statefulset", "idf.log"),
+                        ("chi-clickhouse", "chi-clickhouse", "chi-clickhouse.log"),
+                        ("ncm-platform-arcadedb", "ncm-platform-arcadedb", "ncm-platform-arcadedb.log"),
+                    ]
+                    
+                    for component_name, keyword, local_filename in components:
+                        log_fh.write(f"  - Searching for {component_name} (keyword: {keyword})...\n")
+                        log_fh.flush()
+                        
+                        # Find the log path using kubectl exec
+                        find_cmd = [
+                            "kubectl", "--kubeconfig", str(kubeconfig_path),
+                            "exec", "-n", fluentd_namespace, fluentd_pod,
+                            "--", "find", fluentd_base, "-name", log_filename, "-path", f"*{keyword}*"
+                        ]
+                        
+                        try:
+                            find_result = subprocess.run(
+                                find_cmd, 
+                                stdout=subprocess.PIPE, 
+                                stderr=subprocess.PIPE, 
+                                timeout=30, 
+                                text=True
+                            )
+                            
+                            if find_result.returncode != 0:
+                                log_fh.write(f"    ⚠️ Warning: kubectl exec failed: {find_result.stderr}\n")
+                                continue
+                            
+                            paths = [p.strip() for p in find_result.stdout.splitlines() if p.strip()]
+                            
+                            if not paths:
+                                log_fh.write(f"    ⚠️ Warning: No log paths found for {component_name}\n")
+                                continue
+                            
+                            log_fh.write(f"    ✓ Found {len(paths)} log path(s) for '{keyword}'\n")
+                            
+                            # Use the last path (most recent replica)
+                            remote_path = paths[-1]
+                            log_fh.write(f"    Using: {remote_path}\n")
+                            
+                            # Copy the log file from fluentd pod
+                            local_log = logs_dir / local_filename
+                            cp_cmd = [
+                                "kubectl", "--kubeconfig", str(kubeconfig_path),
+                                "cp", "-n", fluentd_namespace,
+                                f"{fluentd_pod}:{remote_path}",
+                                str(local_log)
+                            ]
+                            
+                            cp_result = subprocess.run(
+                                cp_cmd, 
+                                stdout=subprocess.PIPE, 
+                                stderr=subprocess.PIPE, 
+                                timeout=120, 
+                                text=True
+                            )
+                            
+                            if cp_result.returncode != 0:
+                                log_fh.write(f"    ❌ Failed to copy log: {cp_result.stderr}\n")
+                                continue
+                            
+                            size_kb = local_log.stat().st_size / 1024
+                            log_fh.write(f"    ✅ Copied to {local_filename} ({size_kb:.1f} KB)\n")
+                            
+                        except subprocess.TimeoutExpired:
+                            log_fh.write(f"    ❌ Timeout while fetching {component_name}\n")
+                        except Exception as e:
+                            log_fh.write(f"    ❌ Error: {e}\n")
+                        
+                        log_fh.flush()
+                    
+                    log_fh.write(f"\n✅ All logs fetched to: {logs_dir}\n")
+                    
+                    # Summary of fetched files
+                    log_fh.write(f"\nFetched log files:\n")
+                    for log_file in sorted(logs_dir.glob("*.log")):
+                        size_kb = log_file.stat().st_size / 1024
+                        log_fh.write(f"  - {log_file.name}: {size_kb:.1f} KB\n")
+                    
+                    log_fh.flush()
+                    _log_dir = str(logs_dir)
+                
+                # Add log directory and output directory arguments for Python script
+                if _log_dir:
+                    cmd.append(str(_log_dir))  # First positional arg: log_dir
+                    cmd.append(str(out_dir))   # Second positional arg: output_dir
+                
+                log_fh.write(f"Running command: {' '.join(cmd)}\n")
+                log_fh.flush()
+            
+                # Run the analysis script
+                # Python script writes JSON to data_platform_analysis.json
+                result_file = out_dir / "data_platform_analysis.json"
+                proc_log = out_dir / "analysis_process.log"
+                with open(proc_log, "w") as f:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=f,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        cwd=str(out_dir),
+                    )
+                    exit_code = proc.wait(timeout=600)  # 10 min timeout
+                
+                if exit_code == 0:
+                    log_fh.write(f"✅ Analysis completed successfully\n")
+                    
+                    # Load analysis result JSON (Python script outputs clean JSON)
+                    analysis_data = {}
+                    if result_file.is_file():
+                        try:
+                            with open(result_file, 'r') as f:
+                                analysis_data = json.load(f)
+                            log_fh.write(f"✅ Analysis JSON loaded successfully\n")
+                            summary = analysis_data.get('summary', {})
+                            log_fh.write(f"   Total requests: {summary.get('total_requests', 0)}\n")
+                            log_fh.write(f"   Success rate: {summary.get('success_rate', 0):.2f}%\n")
+                            log_fh.write(f"   Total entities: {summary.get('total_entities', 0)}\n")
+                            log_fh.write(f"   Total errors: {summary.get('total_errors', 0)}\n")
+                        except Exception as e:
+                            log_fh.write(f"⚠️ Could not load analysis JSON: {e}\n")
+                    
+                    with runs_lock:
+                        if run_id in runs:
+                            runs[run_id]["status"] = "completed"
+                            runs[run_id]["summary"]["result_file"] = str(result_file)
+                            runs[run_id]["summary"]["output_dir"] = str(out_dir)
+                            runs[run_id]["summary"]["analysis_result"] = analysis_data
+                else:
+                    log_fh.write(f"❌ Analysis failed with exit code: {exit_code}\n")
+                    with runs_lock:
+                        if run_id in runs:
+                            runs[run_id]["status"] = "failed"
+                            runs[run_id]["error"] = f"Script exited with code {exit_code}"
+        
+        except Exception as exc:
+            with open(log_path, "a", encoding="utf-8") as log_fh:
+                log_fh.write(f"❌ Error: {exc}\n")
+            with runs_lock:
+                if run_id in runs:
+                    runs[run_id]["status"] = "failed"
+                    runs[run_id]["error"] = str(exc)
+        
+        finally:
+            end_ts = dt.datetime.now(dt.timezone.utc)
+            duration_sec = (end_ts - start_ts).total_seconds()
+            
+            with runs_lock:
+                if run_id in runs:
+                    runs[run_id]["finished_at"] = end_ts.isoformat()
+                    runs[run_id]["timing"] = {"duration_sec": duration_sec}
+            
+            # Save to history
+            append_record(HISTORY_FILE, {
+                "run_id": run_id,
+                "status": runs.get(run_id, {}).get("status", "failed"),
+                "job_kind": "data_platform_analyzer",
+                "job_details": payload,
+                "queued_at": queued_at,
+                "finished_at": end_ts.isoformat(),
+                "duration_sec": duration_sec,
+                "log_path": str(log_path),
+            })
+    
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return run_id
+
+
+@app.route("/api/data_platform/analyze", methods=["POST"])
+def api_data_platform_analyze():
+    """Start a data platform analyzer job."""
+    payload = request.get_json(silent=True) or {}
+    
+    analysis_type = str(payload.get("analysis_type", "pipeline"))
+    fetch_fresh = bool(payload.get("fetch_fresh", False))
+    pc_ip = str(payload.get("pc_ip") or "").strip()
+    log_dir = str(payload.get("log_dir") or "").strip()
+    
+    # Validation
+    if fetch_fresh and not pc_ip:
+        return jsonify({"ok": False, "error": "pc_ip is required when fetch_fresh is enabled"}), 400
+    
+    if not fetch_fresh and not log_dir:
+        return jsonify({"ok": False, "error": "log_dir is required when not fetching fresh"}), 400
+    
+    if analysis_type == "request":
+        request_uuid = str(payload.get("request_uuid") or "").strip()
+        if not request_uuid:
+            return jsonify({"ok": False, "error": "request_uuid is required for request tracking"}), 400
+    
+    try:
+        job_id = _enqueue_data_platform_analyzer_run(payload)
+    except Exception as exc:
+        APP_LOGGER.exception("Failed to enqueue data platform analyzer job")
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    
+    return jsonify({
+        "ok": True,
+        "job_id": job_id,
+        "job_url": url_for("job_status", run_id=job_id),
+    })
+
+
+@app.route("/api/data_platform/jobs", methods=["GET"])
+def api_data_platform_jobs():
+    """Return recent data platform analyzer jobs."""
+    rows = [r for r in _index_recent_runs(100)
+            if str(r.get("job_kind") or "") == "data_platform_analyzer"][:20]
+    
+    # Add friendly labels and job_id alias
+    for row in rows:
+        analysis_type = (row.get("job_details") or {}).get("analysis_type", "pipeline")
+        row["analysis_type_label"] = {
+            "pipeline": "📊 Complete Pipeline Flow",
+            "request": "🔍 Request UUID Tracker",
+            "throughput": "📈 Hourly Throughput"
+        }.get(analysis_type, analysis_type)
+        row["timestamp"] = row.get("queued_at", "")[:19].replace("T", " ")
+        # Add job_id as alias for run_id for frontend compatibility
+        row["job_id"] = row.get("run_id", "")
+    
+    return jsonify({"ok": True, "jobs": rows})
+
+
+@app.route("/api/data_platform/result/<run_id>")
+def api_data_platform_result(run_id: str):
+    """View the analysis result for a data platform job."""
+    info = _get_run_info(run_id)
+    if not info or str(info.get("job_kind") or "") != "data_platform_analyzer":
+        abort(404)
+    
+    result_file = Path(str((info.get("summary") or {}).get("result_file") or ""))
+    if not result_file.is_file():
+        abort(404)
+    
+    # Return JSON result
+    with open(result_file, "r") as f:
+        result_data = f.read()
+    
+    return Response(result_data, mimetype="application/json")
+
+
 @app.route("/download/sc_analysis/<run_id>/<filename>")
 def download_sc_analysis_file(run_id: str, filename: str):
     """Download a generated analysis file (json / csv / md) for a SC job."""
@@ -11580,6 +11980,30 @@ def download_sc_analysis_file(run_id: str, filename: str):
         abort(400)
     info = _get_run_info(run_id)
     if not info or str(info.get("job_kind") or "") != "sc_network_analyzer":
+        abort(404)
+    out_dir = Path(str((info.get("summary") or {}).get("output_dir") or ""))
+    if not out_dir.is_dir():
+        abort(404)
+    file_path = out_dir / filename
+    if not file_path.is_file():
+        abort(404)
+    return send_file(str(file_path), as_attachment=True, download_name=filename)
+
+
+@app.route("/download/dp_analysis/<run_id>/<filename>")
+def download_dp_analysis_file(run_id: str, filename: str):
+    """Download a generated analysis file for a Data Platform job."""
+    ALLOWED = {
+        "data_platform_analysis.json",
+        "data_platform_hourly.csv",
+        "data_platform_flows.csv",
+        "data_platform_analysis.md",
+        "analysis_result.json",  # Legacy support
+    }
+    if filename not in ALLOWED:
+        abort(400)
+    info = _get_run_info(run_id)
+    if not info or str(info.get("job_kind") or "") != "data_platform_analyzer":
         abort(404)
     out_dir = Path(str((info.get("summary") or {}).get("output_dir") or ""))
     if not out_dir.is_dir():

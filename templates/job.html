@@ -1067,7 +1067,7 @@
   <!-- Fixed Top Action Bar -->
   <div class="job-top-bar">
     <div class="job-top-bar-left">
-      <span class="job-top-bar-title">{% if info.get('job_kind') == 'disk' %}Bulk VM Disk Job{% elif info.get('job_kind') == 'power' %}VM Power Operations{% elif info.get('job_kind') == 'recovery_delete' %}Recovery Points Delete Job{% elif info.get('job_kind') == 'pipeline' %}Full Pipeline Run (Disk + Snapshot){% elif info.get('job_kind') == 'cg_reports' %}CG Reports Download Job{% elif info.get('job_kind') == 'cg_data_loader' %}CG Data Loader Job{% elif info.get('job_kind') == 'ipfix' %}IPFIX Traffic Job{% elif info.get('job_kind') == 'sc_network_analyzer' %}SC Network Log Analyzer{% elif info.get('job_kind') == 'sc_security_analyzer' %}SC Security Reports Analyzer{% elif info.get('job_kind') == 'sc_pipeline_analyzer' %}SC Pipeline Analyzer{% else %}Bulk Snapshot Run{% endif %}</span>
+      <span class="job-top-bar-title">{% if info.get('job_kind') == 'disk' %}Bulk VM Disk Job{% elif info.get('job_kind') == 'power' %}VM Power Operations{% elif info.get('job_kind') == 'recovery_delete' %}Recovery Points Delete Job{% elif info.get('job_kind') == 'pipeline' %}Full Pipeline Run (Disk + Snapshot){% elif info.get('job_kind') == 'cg_reports' %}CG Reports Download Job{% elif info.get('job_kind') == 'cg_data_loader' %}CG Data Loader Job{% elif info.get('job_kind') == 'ipfix' %}IPFIX Traffic Job{% elif info.get('job_kind') == 'sc_network_analyzer' %}SC Network Log Analyzer{% elif info.get('job_kind') == 'sc_security_analyzer' %}SC Security Reports Analyzer{% elif info.get('job_kind') == 'sc_pipeline_analyzer' %}SC Pipeline Analyzer{% elif info.get('job_kind') == 'data_platform_analyzer' %}Data Platform Analyzer{% else %}Bulk Snapshot Run{% endif %}</span>
       <div class="job-top-bar-status">
         <span style="color: rgba(255,255,255,0.8); font-size: 0.875rem;">Status:</span>
         <span id="status-badge" class="status status-{{ info.status }}">{{ info.status }}</span>
@@ -1083,7 +1083,7 @@
         </div>
       </div>
       <a id="dl" class="btn disabled" href="{{ url_for('download', run_id=run_id) }}" download>Download log</a>
-      <a class="btn secondary" href="{% if info.get('job_kind') == 'ipfix' %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
+      <a class="btn secondary" href="{% if info.get('job_kind') == 'ipfix' %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% elif info.get('job_kind') == 'data_platform_analyzer' %}{{ url_for('data_platform_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
     </div>
   </div>
 
@@ -1112,7 +1112,7 @@
 
   <div id="run-error" class="errbox" style="display:none;"></div>
   <p id="cancel-msg" class="meta" style="display:none;"></p>
-  {% if info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer') %}
+  {% if info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer') %}
   <div id="snapshot-info-wrap" class="disk-progress" style="display:block; margin-top: 1rem;">
     <strong>Snapshot Run Info</strong>
     <div id="snapshot-info-grid" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin-top: 0.75rem;">
@@ -1540,6 +1540,26 @@
         <div class="disk-summary-card-label">Thread Count</div>
         <div class="disk-summary-card-value">{{ summary.get('thread_count', '—') }}</div>
       </div>
+      <div class="disk-summary-card" style="border-left: 3px solid #7c3aed;">
+        <div class="disk-summary-card-label">Asked Rate</div>
+        <div class="disk-summary-card-value" id="ipfix-asked-rate">
+          {% if summary.get('rate') %}
+            {{ summary.get('rate') }}/sec
+            <div style="font-size:0.75rem;font-weight:500;color:#6b7280;margin-top:0.2rem;">
+              {{ '%.0f'|format(summary.get('rate')|float * 60) }}/min ·
+              {{ '%.0f'|format(summary.get('rate')|float * 300) }}/5min
+            </div>
+          {% else %}
+            Unlimited
+          {% endif %}
+        </div>
+      </div>
+      {% if summary.get('duration') is not none %}
+      <div class="disk-summary-card">
+        <div class="disk-summary-card-label">Flow Duration</div>
+        <div class="disk-summary-card-value">{{ summary.get('duration') }}s{% if summary.get('duration') == 0 %} <span style="font-size:0.75rem;color:#6b7280;">(1 write)</span>{% endif %}</div>
+      </div>
+      {% endif %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Parallel Execution</div>
         <div class="disk-summary-card-value">{{ 'Yes' if summary.get('parallel') else 'No' }}</div>
@@ -1625,9 +1645,17 @@
           <div class="disk-summary-card-label">Elapsed</div>
           <div class="disk-summary-card-value" id="ipfix-elapsed">—</div>
         </div>
-        <div class="disk-summary-card">
-          <div class="disk-summary-card-label">Rate (flows/min)</div>
+        <div class="disk-summary-card" style="border-left: 3px solid #7c3aed;">
+          <div class="disk-summary-card-label">Asked Rate</div>
+          <div class="disk-summary-card-value" id="ipfix-asked-rate-live">—</div>
+        </div>
+        <div class="disk-summary-card" style="border-left: 3px solid #059669;">
+          <div class="disk-summary-card-label">Actual Rate</div>
           <div class="disk-summary-card-value" id="ipfix-rate">—</div>
+        </div>
+        <div class="disk-summary-card">
+          <div class="disk-summary-card-label">Rate Gap</div>
+          <div class="disk-summary-card-value" id="ipfix-rate-gap">—</div>
         </div>
         <div class="disk-summary-card">
           <div class="disk-summary-card-label">ETA</div>
@@ -5826,6 +5854,535 @@
     <div id="lv-trunc" style="display:none;"></div>
   </div>
   {% endif %}
+
+  {# ══════════════════════════════════════════════════════════════════════════
+     DATA PLATFORM ANALYZER
+     ══════════════════════════════════════════════════════════════════════════ #}
+  {% if info.get('job_kind') == 'data_platform_analyzer' %}
+  {% set dp_summary = info.get('summary', {}) %}
+  {% set dp_result = dp_summary.get('analysis_result', {}) %}
+  {% if dp_result %}
+  {% set summary = dp_result.get('summary', {}) %}
+  {% set components = dp_result.get('components', {}) %}
+  {% set perf = dp_result.get('performance', {}) %}
+  {% set service_flows = dp_result.get('service_flows', {}) %}
+  {% set entity_types = dp_result.get('entity_types', {}) %}
+  {% set nats_data = dp_result.get('nats', {}) %}
+  {% set errors = dp_result.get('errors', {}) %}
+  {% set time_range = dp_result.get('time_range', {}) %}
+  {% set pipeline = dp_result.get('pipeline', {}) %}
+  {% set hourly = dp_result.get('hourly', []) %}
+  {% set request_uuids = dp_result.get('request_uuids', []) %}
+
+  <!-- ══ Sticky Export Action Bar ══════════════════════════════════════════ -->
+  {% if dp_summary.get('output_dir') %}
+  <div class="scn-action-bar">
+    <div class="scn-action-bar-title">📥 Export Analysis Reports</div>
+    <div class="scn-action-links">
+      <a href="{{ url_for('download_dp_analysis_file', run_id=run_id, filename='data_platform_analysis.json') }}" class="btn btn-secondary">JSON Report</a>
+      <a href="{{ url_for('download_dp_analysis_file', run_id=run_id, filename='data_platform_hourly.csv') }}" class="btn btn-secondary">Hourly CSV</a>
+      <a href="{{ url_for('download_dp_analysis_file', run_id=run_id, filename='data_platform_flows.csv') }}" class="btn btn-secondary">Flows CSV</a>
+      <a href="{{ url_for('download_dp_analysis_file', run_id=run_id, filename='data_platform_analysis.md') }}" class="btn btn-secondary">Markdown</a>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- ══ 0. Pipeline Overview (Multi-Service) ═══════════════════════════════ -->
+  {% set pl_status = pipeline.get('overall_status', 'unknown') %}
+  {% set pl_cause = pipeline.get('root_cause', '') %}
+  {% set stages = pipeline.get('stages', []) %}
+
+  <div class="scn-sec" id="dp-pipeline-section" style="margin-top: 1rem;">
+    <!-- ── Section title ── -->
+    <div class="scn-sec-title">
+      🔗 End-to-End Data Platform Pipeline
+      <span style="margin-left:auto;font-size:.8rem;font-weight:500;padding:.2rem .6rem;border-radius:12px;
+        {% if pl_status=='healthy' %}background:#dcfce7;color:#15803d;
+        {% elif pl_status=='degraded' %}background:#fee2e2;color:#b91c1c;
+        {% else %}background:#fef9c3;color:#92400e;{% endif %}">
+        {% if pl_status=='healthy' %}✅ Healthy
+        {% elif pl_status=='degraded' %}❌ Degraded
+        {% else %}⚠ Warning{% endif %}
+      </span>
+    </div>
+
+    <!-- ── Root cause banner ── -->
+    {% if pl_cause %}
+    <div style="display:flex;align-items:flex-start;gap:.6rem;padding:.6rem .85rem;margin-bottom:.75rem;border-radius:8px;font-size:.84rem;
+      {% if pl_status=='degraded' %}background:#fef2f2;border:1px solid #fca5a5;
+      {% else %}background:#fffbeb;border:1px solid #fcd34d;{% endif %}">
+      <span style="font-size:1.1rem;line-height:1.3;">{% if pl_status=='degraded' %}🚨{% else %}ℹ️{% endif %}</span>
+      <div>
+        <div style="font-weight:700;{% if pl_status=='degraded' %}color:#b91c1c;{% else %}color:#92400e;{% endif %}">
+          Root Cause
+        </div>
+        <div style="color:#374151;margin-top:.15rem;font-size:.8rem;">{{ pl_cause }}</div>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ── Pipeline flow bar ── -->
+    <div style="display:flex;align-items:stretch;gap:0;margin-bottom:1rem;overflow-x:auto;
+                border:1px solid #e5e7eb;border-radius:10px;background:#f8fafc;">
+      {% for st in stages %}
+      {% set sc = st.get('status','idle') %}
+      <div style="flex:1;min-width:140px;padding:.6rem .5rem;text-align:center;
+                  border-right:{% if not loop.last %}1px solid #e5e7eb{% else %}none{% endif %};">
+        <div style="font-size:1.2rem;margin-bottom:.15rem;">{{ st.get('icon','📦') }}</div>
+        <div style="font-size:.73rem;font-weight:700;color:#1f2937;line-height:1.3;">{{ st.get('label','') }}</div>
+        <div style="margin:.25rem 0;font-size:.7rem;font-weight:600;
+            {% if sc=='ok' %}color:#15803d;{% elif sc=='error' %}color:#b91c1c;{% elif sc=='warn' %}color:#92400e;{% else %}color:#6b7280;{% endif %}">
+          {% if sc=='ok' %}✅ OK{% elif sc=='error' %}❌ Error{% elif sc=='warn' %}⚠ Warn{% else %}⏸ Idle{% endif %}
+        </div>
+        <div style="font-size:.68rem;color:#6b7280;">{{ st.get('metric','') }}</div>
+      </div>
+      {% if not loop.last %}
+      <div style="display:flex;align-items:center;justify-content:center;width:16px;padding:0;background:#e5e7eb;color:#9ca3af;font-size:.7rem;">→</div>
+      {% endif %}
+      {% endfor %}
+    </div>
+  </div>
+
+
+  <!-- ══ 1. Top-Level KPI Cards ════════════════════════════════════════════ -->
+  <div class="scn-sec">
+    <div class="scn-sec-title">📊 Analysis Summary</div>
+    
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.85rem;margin-bottom:1.5rem;">
+      
+      <!-- Analysis Time Range -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.85rem;text-align:center;">
+        <div style="font-size:.7rem;color:#6b7280;margin-bottom:.35rem;font-weight:500;">📅 TIME RANGE</div>
+        <div style="font-size:.7rem;font-weight:600;color:#374151;line-height:1.3;">
+          {% if time_range.get('start') and not time_range.get('start').startswith('unknown') %}
+            {{ time_range.get('start', '')[:19] }}<br>→<br>{{ time_range.get('end', '')[:19] }}
+          {% else %}
+            <span style="color:#9ca3af;">Not available</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Total Requests -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.85rem;text-align:center;">
+        <div style="font-size:.7rem;color:#6b7280;margin-bottom:.35rem;font-weight:500;">📊 TOTAL REQUESTS</div>
+        <div style="font-size:2rem;font-weight:700;color:#1e40af;">{{ '{:,}'.format(summary.get('total_requests', 0)) }}</div>
+      </div>
+
+      <!-- Success Rate -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.85rem;text-align:center;">
+        <div style="font-size:.7rem;color:#6b7280;margin-bottom:.35rem;font-weight:500;">✅ SUCCESS RATE</div>
+        <div style="font-size:2rem;font-weight:700;color:{% if summary.get('success_rate', 0) >= 99 %}#15803d{% elif summary.get('success_rate', 0) >= 95 %}#92400e{% else %}#b91c1c{% endif %};">
+          {{ "%.2f"|format(summary.get('success_rate', 0)) }}%
+        </div>
+      </div>
+
+      <!-- Entities Processed -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.85rem;text-align:center;">
+        <div style="font-size:.7rem;color:#6b7280;margin-bottom:.35rem;font-weight:500;">📦 ENTITIES</div>
+        <div style="font-size:2rem;font-weight:700;color:#1e40af;">{{ '{:,}'.format(summary.get('total_entities', 0)) }}</div>
+      </div>
+
+      <!-- Errors -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.85rem;text-align:center;">
+        <div style="font-size:.7rem;color:#6b7280;margin-bottom:.35rem;font-weight:500;">❌ ERRORS</div>
+        <div style="font-size:2rem;font-weight:700;color:{% if summary.get('total_errors', 0) == 0 %}#15803d{% else %}#b91c1c{% endif %};">
+          {{ '{:,}'.format(summary.get('total_errors', 0)) }}
+        </div>
+      </div>
+    
+    </div>
+  </div>
+
+  <!-- ══ 2. Component-wise Metrics ══════════════════════════════════════ -->
+  <div class="scn-sec">
+    <div class="scn-sec-title">🔧 Component Details</div>
+    
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem;margin-bottom:1.5rem;">
+      
+      <!-- Infra Data Receiver -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;">
+        <div style="font-weight:700;color:#111827;margin-bottom:.75rem;border-bottom:2px solid #f59e0b;padding-bottom:.5rem;">📡 Infra Data Receiver</div>
+        <div style="display:grid;gap:.5rem;font-size:.85rem;">
+          <div><span style="color:#6b7280;">Requests:</span> <strong>{{ '{:,}'.format(components.get('infra_receiver', {}).get('requests', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Entities:</span> <strong>{{ '{:,}'.format(components.get('infra_receiver', {}).get('entities', 0)) }}</strong></div>
+        </div>
+      </div>
+
+      <!-- Data Processor -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;">
+        <div style="font-weight:700;color:#111827;margin-bottom:.75rem;border-bottom:2px solid #3b82f6;padding-bottom:.5rem;">⚙️ Data Processor</div>
+        <div style="display:grid;gap:.5rem;font-size:.85rem;">
+          <div><span style="color:#6b7280;">Operations:</span> <strong>{{ '{:,}'.format(components.get('data_processor', {}).get('operations', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Graph Exports:</span> <strong style="color:#15803d;">{{ '{:,}'.format(components.get('data_processor', {}).get('graph_exports', 0)) }}</strong></div>
+        </div>
+      </div>
+
+      <!-- DCIS -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;">
+        <div style="font-weight:700;color:#111827;margin-bottom:.75rem;border-bottom:2px solid #8b5cf6;padding-bottom:.5rem;">🔄 DCIS</div>
+        <div style="display:grid;gap:.5rem;font-size:.85rem;">
+          <div><span style="color:#6b7280;">Successful:</span> <strong style="color:#15803d;">{{ '{:,}'.format(components.get('dcis', {}).get('successful', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Failed:</span> <strong style="color:{% if components.get('dcis', {}).get('failed', 0) > 0 %}#b91c1c{% else %}#6b7280{% endif %};">{{ '{:,}'.format(components.get('dcis', {}).get('failed', 0)) }}</strong></div>
+        </div>
+      </div>
+
+      <!-- ArcadeDB -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;">
+        <div style="font-weight:700;color:#111827;margin-bottom:.75rem;border-bottom:2px solid #ef4444;padding-bottom:.5rem;">🗄️ ArcadeDB</div>
+        <div style="display:grid;gap:.5rem;font-size:.85rem;">
+          <div><span style="color:#6b7280;">Operations:</span> <strong>{{ '{:,}'.format(components.get('arcadedb', {}).get('operations', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Nodes:</span> <strong>{{ '{:,}'.format(components.get('arcadedb', {}).get('nodes', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Edges:</span> <strong>{{ '{:,}'.format(components.get('arcadedb', {}).get('edges', 0)) }}</strong></div>
+        </div>
+      </div>
+
+      <!-- NATS -->
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;">
+        <div style="font-weight:700;color:#111827;margin-bottom:.75rem;border-bottom:2px solid #10b981;padding-bottom:.5rem;">📨 NATS JetStream</div>
+        <div style="display:grid;gap:.5rem;font-size:.85rem;">
+          <div><span style="color:#6b7280;">Streams:</span> <strong>{{ '{:,}'.format(components.get('nats', {}).get('unique_streams', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">Messages:</span> <strong>{{ '{:,}'.format(components.get('nats', {}).get('total_messages', 0)) }}</strong></div>
+          <div><span style="color:#6b7280;">State Writes:</span> <strong>{{ '{:,}'.format(components.get('nats', {}).get('state_writes', 0)) }}</strong></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+    <!-- ══ Hourly Throughput ══ -->
+    {% set hourly = dp_result.get('hourly', []) %}
+    {% if hourly %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">📈 Hourly Throughput</h3>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Hour</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Requests</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Entities</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Successful</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Errors</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Avg Duration</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Success Rate</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for hour_data in hourly %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-family: monospace; font-size: 0.8rem;">{{ hour_data.get('hour', '') }}</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600;">{{ '{:,}'.format(hour_data.get('requests', 0)) }}</td>
+              <td style="padding: 0.5rem; text-align: right;">{{ '{:,}'.format(hour_data.get('entities', 0)) }}</td>
+              <td style="padding: 0.5rem; text-align: right; color: #15803d;">{{ '{:,}'.format(hour_data.get('successful', 0)) }}</td>
+              <td style="padding: 0.5rem; text-align: right; color: {% if hour_data.get('errors', 0) > 0 %}#b91c1c{% else %}#6b7280{% endif %};">
+                {{ '{:,}'.format(hour_data.get('errors', 0)) }}
+              </td>
+              <td style="padding: 0.5rem; text-align: right; font-family: monospace;">{{ "%.3f"|format(hour_data.get('avg_duration_seconds', 0)) }}s</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: {% if hour_data.get('success_rate_percent', 0) >= 99 %}#15803d{% elif hour_data.get('success_rate_percent', 0) >= 95 %}#92400e{% else %}#b91c1c{% endif %};">
+                {{ "%.2f"|format(hour_data.get('success_rate_percent', 0)) }}%
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ══ Service Flows ══ -->
+    {% set service_flows = dp_result.get('service_flows', {}) %}
+    {% if service_flows %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">🔄 Service-to-Service Flows</h3>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">From → To</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Count</th>
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% if service_flows.get('data_processor_to_dcis') %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-weight: 600;">Data Processor → DCIS</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: #1e40af;">
+                {{ '{:,}'.format(service_flows['data_processor_to_dcis'].get('count', 0)) }}
+              </td>
+              <td style="padding: 0.5rem; color: #6b7280;">
+                {{ '{:,}'.format(service_flows['data_processor_to_dcis'].get('total_entities', 0)) }} entities transferred
+              </td>
+            </tr>
+            {% endif %}
+            {% if service_flows.get('dcis_to_arcadedb') %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-weight: 600;">DCIS → ArcadeDB</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: #1e40af;">
+                {{ '{:,}'.format(service_flows['dcis_to_arcadedb'].get('count', 0)) }}
+              </td>
+              <td style="padding: 0.5rem; color: #6b7280;">
+                {{ '{:,}'.format(service_flows['dcis_to_arcadedb'].get('total_root_nodes', 0)) }} nodes, 
+                {{ '{:,}'.format(service_flows['dcis_to_arcadedb'].get('total_edges', 0)) }} edges
+              </td>
+            </tr>
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ══ Entity Types ══ -->
+    {% set entity_types = dp_result.get('entity_types', {}) %}
+    {% if entity_types %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">📦 Entity Type Distribution</h3>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Entity Type</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Count</th>
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Distribution</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% set total_entities = entity_types.values() | sum %}
+            {% for entity_type, count in entity_types.items() %}
+            {% set percentage = (count / total_entities * 100) if total_entities > 0 else 0 %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-weight: 600;">{{ entity_type }}</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: #1e40af;">{{ '{:,}'.format(count) }}</td>
+              <td style="padding: 0.5rem;">
+                <div style="display: flex; align-items: center; gap: 0.5rem;">
+                  <div style="flex: 1; background: #f3f4f6; border-radius: 4px; height: 8px; overflow: hidden;">
+                    <div style="background: #3b82f6; height: 100%; width: {{ percentage }}%;"></div>
+                  </div>
+                  <span style="font-size: 0.75rem; color: #6b7280; min-width: 50px; text-align: right;">{{ "%.1f"|format(percentage) }}%</span>
+                </div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ══ NATS Streams ══ -->
+    {% set nats_data = dp_result.get('nats', {}) %}
+    {% if nats_data.get('streams') %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">📨 NATS Stream Activity</h3>
+      
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
+        <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem; text-align: center;">
+          <div style="font-size: 0.75rem; color: #6b7280; margin-bottom: 0.25rem;">Unique Streams</div>
+          <div style="font-size: 1.5rem; font-weight: 700; color: #1e40af;">{{ nats_data.get('unique_streams', 0) }}</div>
+        </div>
+        <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem; text-align: center;">
+          <div style="font-size: 0.75rem; color: #6b7280; margin-bottom: 0.25rem;">Total Messages</div>
+          <div style="font-size: 1.5rem; font-weight: 700; color: #1e40af;">{{ '{:,}'.format(nats_data.get('total_messages', 0)) }}</div>
+        </div>
+      </div>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Stream Name</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Activity Count</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for stream_name, activity_count in nats_data.get('streams', {}).items() %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-family: monospace; font-size: 0.8rem;">{{ stream_name }}</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: #1e40af;">{{ '{:,}'.format(activity_count) }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ══ Performance Distribution ══ -->
+    {% set perf = dp_result.get('performance', {}) %}
+    {% if perf %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">📊 Performance Distribution</h3>
+      
+      <div style="display: grid; gap: 1.5rem;">
+        <!-- DCIS Performance -->
+        <div>
+          <div style="font-weight: 600; margin-bottom: 0.75rem; color: #374151;">DCIS Duration Statistics</div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem;">
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Average</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #1e40af;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('avg', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Min</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #15803d;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('min', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P50</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #1e40af;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('p50', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P95</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #f59e0b;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('p95', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P99</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #f97316;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('p99', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Max</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #b91c1c;">{{ "%.3f"|format(perf.get('dcis_duration_seconds', {}).get('max', 0)) }}s</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ArcadeDB Performance -->
+        <div>
+          <div style="font-weight: 600; margin-bottom: 0.75rem; color: #374151;">ArcadeDB Duration Statistics</div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem;">
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Average</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #1e40af;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('avg', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Min</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #15803d;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('min', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P50</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #1e40af;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('p50', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P95</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #f59e0b;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('p95', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">P99</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #f97316;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('p99', 0)) }}s</div>
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 0.75rem;">
+              <div style="font-size: 0.7rem; color: #6b7280; margin-bottom: 0.25rem;">Max</div>
+              <div style="font-size: 1.1rem; font-weight: 700; color: #b91c1c;">{{ "%.3f"|format(perf.get('arcade_duration_seconds', {}).get('max', 0)) }}s</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ══ Request UUID Tracking (Top 100) ══ -->
+    {% set request_uuids = dp_result.get('request_uuids', []) %}
+    {% if request_uuids %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">🔍 Request UUID Tracking (Top {{ [request_uuids|length, 100]|min }} of {{ request_uuids|length }})</h3>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Request UUID</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">DP → DCIS</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">DCIS → Arcade</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Entities</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for req in request_uuids[:100] %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-family: monospace; font-size: 0.75rem; color: #3b82f6;">{{ req.get('uuid', '') }}</td>
+              <td style="padding: 0.5rem; text-align: right;">{{ req.get('dp_to_dcis_count', 0) }}</td>
+              <td style="padding: 0.5rem; text-align: right;">{{ req.get('dcis_to_arcade_count', 0) }}</td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600;">{{ '{:,}'.format(req.get('total_entities', 0)) }}</td>
+              <td style="padding: 0.5rem; text-align: right;">
+                <span style="display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; 
+                      {% if req.get('has_errors', False) %}background: #fef2f2; color: #b91c1c;{% else %}background: #f0fdf4; color: #15803d;{% endif %}">
+                  {% if req.get('has_errors', False) %}ERROR{% else %}OK{% endif %}
+                </span>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if request_uuids|length > 100 %}
+      <div style="margin-top: 0.75rem; padding: 0.75rem; background: #f8fafc; border-radius: 6px; text-align: center; color: #6b7280; font-size: 0.85rem;">
+        Showing top 100 of {{ '{:,}'.format(request_uuids|length) }} total request UUIDs
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- ══ Error Summary ══ -->
+    {% if errors.get('by_type') %}
+    <div style="background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem;">
+      <h3 style="margin: 0 0 1rem 0; font-size: 1.1rem; color: #111827;">❌ Error Summary</h3>
+      
+      <div style="overflow-x: auto;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="background: #f8fafc; border-bottom: 2px solid #e5e7eb;">
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Error Type</th>
+              <th style="padding: 0.5rem; text-align: right; color: #374151;">Count</th>
+              <th style="padding: 0.5rem; text-align: left; color: #374151;">Message</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for error_type, error_data in errors.get('by_type', {}).items() %}
+            <tr style="border-bottom: 1px solid #f3f4f6;">
+              <td style="padding: 0.5rem; font-family: monospace; color: {% if error_data.get('count', 0) > 0 %}#b91c1c{% else %}#6b7280{% endif %};">
+                {{ error_type }}
+              </td>
+              <td style="padding: 0.5rem; text-align: right; font-weight: 600; color: {% if error_data.get('count', 0) > 0 %}#b91c1c{% else %}#15803d{% endif %};">
+                {{ error_data.get('count', 0) }}
+              </td>
+              <td style="padding: 0.5rem; color: #6b7280;">
+                {{ error_data.get('message', '—') }}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+  <!-- ══ Raw Job Execution Log (at bottom) ═══════════════════════════════ -->
+  <div class="scn-sec" style="margin-top: 2rem;">
+    <div class="scn-sec-title">🖥️ Job Execution Log</div>
+    
+    <!-- Log viewer control bar -->
+    <div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px 8px 0 0;padding:.6rem .85rem;display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;">
+      <button class="btn btn-secondary" onclick="document.getElementById('dp-raw-log').style.display='block';this.style.display='none';" style="font-size:.8rem;padding:.4rem .7rem;">
+        Show Raw Log
+      </button>
+      <div style="margin-left:auto;font-size:.75rem;color:#6b7280;">
+        <label><input type="checkbox" id="dp-log-wrap" onchange="document.getElementById('dp-log-content').style.whiteSpace=this.checked?'pre-wrap':'pre';"> Word Wrap</label>
+      </div>
+    </div>
+    
+    <div id="dp-raw-log" style="display:none;background:#1f2937;color:#e5e7eb;border-radius:0 0 8px 8px;padding:1rem;font-family:monospace;font-size:.75rem;max-height:500px;overflow:auto;">
+      <pre id="dp-log-content" style="margin:0;white-space:pre;">Loading log...</pre>
+    </div>
+  </div>
+
+  </div>
+  {% endif %}
+  {% endif %}
+
   {# ── Raw pre: disk/power jobs only ── #}
   <pre id="log" class="{% if info.get('job_kind') == 'disk' %}disk-job-log{% elif info.get('job_kind') == 'power' %}disk-job-log{% endif %}"
        style="{% if info.get('job_kind') not in ('disk', 'power') %}display:none{% endif %}">{% if info.get('job_kind') == 'disk' %}Loading VM summaries…{% elif info.get('job_kind') == 'power' %}Loading power operation status…{% else %}Loading log…{% endif %}</pre>
@@ -5840,7 +6397,8 @@
     const isScNetAnalyzerJob = {{ (info.get('job_kind') == 'sc_network_analyzer') | tojson }};
     const isScSecAnalyzerJob = {{ (info.get('job_kind') == 'sc_security_analyzer') | tojson }};
     const isScPlAnalyzerJob  = {{ (info.get('job_kind') == 'sc_pipeline_analyzer') | tojson }};
-    const isSnapshotJob = {{ (info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer')) | tojson }};
+    const isDataPlatformJob  = {{ (info.get('job_kind') == 'data_platform_analyzer') | tojson }};
+    const isSnapshotJob = {{ (info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer')) | tojson }};
     const dl = document.getElementById('dl');
     const logEl = document.getElementById('log');
     const badge = document.getElementById('status-badge');
@@ -7037,6 +7595,7 @@
       // ── Determine stats: prefer server-side counters, fallback to regex ──
       let totalFlows = 0, totalBatches = 0, completedBatches = 0;
       let successfulFlows = 0, failedFlows = 0, completedFlows = 0, elapsedSec = 0;
+      let askedRate = 0, actualRateSec = 0;
 
       if (liveStats && typeof liveStats === 'object') {
         totalFlows      = Number(liveStats.total_flows      || 0);
@@ -7046,13 +7605,21 @@
         failedFlows     = Number(liveStats.failed_flows     || 0);
         completedFlows  = Number(liveStats.completed_flows  || 0);
         elapsedSec      = Number(liveStats.elapsed_sec      || 0);
+        askedRate       = Number(liveStats.asked_rate_per_sec || 0);
+        actualRateSec   = Number(liveStats.actual_rate_per_sec || 0);
       }
+
+      // Asked rate from job summary (static card / live card)
+      try {
+        const summRate = {{ (info.get('summary') or {}).get('rate') or 0 }};
+        if (!askedRate && summRate) askedRate = Number(summRate) || 0;
+      } catch (e) {}
 
       // Fallback: regex parse log tail (always try to fill zeros from log)
       if (logText) {
         if (!totalFlows) {
           const builtM = logText.match(/Built (\d+) flows/);
-          const planM  = logText.match(/Plan: (\d+) flows/);
+          const planM  = logText.match(/Plan:\s*(\d+) flows/);
           if (builtM) totalFlows = parseInt(builtM[1], 10);
           else if (planM) totalFlows = parseInt(planM[1], 10);
         }
@@ -7072,9 +7639,19 @@
         if (!completedFlows) {
           const ms = (logText.match(/-> \[SUCCESS/g) || []).length;
           const mf = (logText.match(/-> \[FAILED/g)  || []).length;
-          successfulFlows = Math.max(successfulFlows, ms);
-          failedFlows     = Math.max(failedFlows, mf);
-          completedFlows  = successfulFlows + failedFlows;
+          // Live mode: count TCP/UDP flow start lines
+          const liveLines = logText.match(/(?:^|\n)(?:\d{4}-\d{2}-\d{2}T[^\n]* )?((?:TCP|UDP) \S+:\S+ -> \S+:\d+)/g) || [];
+          if (ms + mf > 0) {
+            successfulFlows = Math.max(successfulFlows, ms);
+            failedFlows     = Math.max(failedFlows, mf);
+            completedFlows  = successfulFlows + failedFlows;
+          } else if (liveLines.length) {
+            let liveFail = 0;
+            liveLines.forEach(function (ln) { if (ln.indexOf('error=') !== -1) liveFail++; });
+            successfulFlows = Math.max(successfulFlows, liveLines.length - liveFail);
+            failedFlows     = Math.max(failedFlows, liveFail);
+            completedFlows  = successfulFlows + failedFlows;
+          }
         }
         if (!elapsedSec) {
           const tsMatches = logText.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g);
@@ -7086,10 +7663,23 @@
             } catch(e) {}
           }
         }
+        if (!askedRate) {
+          const rateM = logText.match(/--rate\s+(\d+(?:\.\d+)?)/);
+          if (rateM) askedRate = parseFloat(rateM[1]) || 0;
+        }
       }
 
       // ── Update stat cards ──
       const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+      const setHtml = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+      const fmtRate = (perSec) => {
+        if (!perSec || perSec <= 0) return '—';
+        const s = perSec >= 10 ? perSec.toFixed(1) : perSec.toFixed(2);
+        return s + '/sec'
+          + '<div style="font-size:0.75rem;font-weight:500;color:#6b7280;margin-top:0.15rem;">'
+          + Math.round(perSec * 60).toLocaleString() + '/min · '
+          + Math.round(perSec * 300).toLocaleString() + '/5min</div>';
+      };
 
       if (totalFlows > 0) set('ipfix-expected-flows', totalFlows.toLocaleString());
       set('ipfix-completed-flows', completedFlows > 0 ? completedFlows.toLocaleString() : '0');
@@ -7104,11 +7694,30 @@
         set('ipfix-batches-done', completedBatches.toLocaleString());
       }
 
-      // Rate and ETA
-      const ratePerMin = (elapsedSec > 0 && completedFlows > 0)
-        ? Math.round((completedFlows / elapsedSec) * 60)
-        : 0;
-      set('ipfix-rate', ratePerMin > 0 ? ratePerMin.toLocaleString() : '—');
+      // Asked vs actual rate
+      if (!actualRateSec && elapsedSec > 0 && completedFlows > 0) {
+        actualRateSec = completedFlows / elapsedSec;
+      }
+      setHtml('ipfix-asked-rate-live', askedRate > 0 ? fmtRate(askedRate) : 'Unlimited');
+      setHtml('ipfix-rate', actualRateSec > 0 ? fmtRate(actualRateSec) : '—');
+
+      const gapEl = document.getElementById('ipfix-rate-gap');
+      if (gapEl) {
+        if (askedRate > 0 && actualRateSec > 0) {
+          const pct = Math.round((actualRateSec / askedRate) * 100);
+          const behind = actualRateSec < askedRate * 0.5;
+          gapEl.style.color = behind ? '#dc2626' : (pct >= 90 ? '#059669' : '#b45309');
+          gapEl.textContent = pct + '% of asked';
+        } else if (askedRate > 0) {
+          gapEl.textContent = 'waiting…';
+          gapEl.style.color = '';
+        } else {
+          gapEl.textContent = '—';
+          gapEl.style.color = '';
+        }
+      }
+
+      const ratePerMin = actualRateSec > 0 ? actualRateSec * 60 : 0;
       const remainingFlows = totalFlows > 0 ? Math.max(0, totalFlows - completedFlows) : 0;
       set('ipfix-eta', fmtEta(remainingFlows, ratePerMin));
 
@@ -7128,7 +7737,8 @@
         progBar.style.width = pct + '%';
         progBar.style.background = failedFlows > 0 ? '#f59e0b' : '#3b82f6';
         const parts = [pct + '% complete (' + completedFlows.toLocaleString() + ' / ' + totalFlows.toLocaleString() + ' flows)'];
-        if (ratePerMin > 0) parts.push(ratePerMin.toLocaleString() + ' flows/min');
+        if (actualRateSec > 0) parts.push(actualRateSec.toFixed(2) + '/sec actual');
+        if (askedRate > 0) parts.push(askedRate + '/sec asked');
         if (progLbl) progLbl.textContent = parts.join(' · ');
       }
 

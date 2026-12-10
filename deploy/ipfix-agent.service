@@ -1,0 +1,35 @@
+[Unit]
+Description=IPFIX guest traffic-generation agent
+Documentation=file:///opt/ipfix-agent/docs/IPFIX_AGENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ipfix-agent
+Group=ipfix-agent
+WorkingDirectory=/opt/ipfix-agent
+Environment=IPFIX_AGENT_CONFIG=/etc/ipfix-agent/config.json
+EnvironmentFile=-/etc/ipfix-agent/environment
+ExecStart=/usr/bin/python3 -m ipfix_agent --config /etc/ipfix-agent/config.json
+Restart=on-failure
+RestartSec=3
+# Resource bounds — prevent uncontrolled growth
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=512M
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/ipfix-agent /etc/ipfix-agent
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Allow binding low ports only if required (commented by default):
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+{
+  "bind_host": "0.0.0.0",
+  "bind_port": 8743,
+  "auth_token": "CHANGE_ME",
+  "require_auth": true,
+  "max_queue_size": 128,
+  "max_workers": 8,
+  "default_job_timeout_sec": 120,
+  "job_retention_sec": 3600,
+  "heartbeat_interval_sec": 2.0,
+  "log_level": "INFO",
+  "log_json": true,
+  "log_file": "/var/log/ipfix-agent/agent.log",
+  "allowed_bind_ips": []
+}

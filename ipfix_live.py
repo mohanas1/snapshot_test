@@ -12,6 +12,7 @@ Example:
 
 import argparse
 import ipaddress
+import json
 import os
 import random
 import re
@@ -28,6 +29,18 @@ try:
     import paramiko
 except ImportError:
     sys.exit("paramiko is required: pip install paramiko")
+
+from ipfix_ssh_pool import ManagedSSHHandle, SSHConnectionManager
+from ipfix_controller import (
+    AgentPool,
+    AgentUnavailableError,
+    BackendMetrics,
+    DistributedScheduler,
+    FlowLease,
+    FlowStartRateController,
+    create_agent_pool,
+)
+from ipfix_controller.agent_client import AgentClientError
 
 
 # Lazy-load default IPs to avoid FileNotFoundError at import time
@@ -165,6 +178,21 @@ PARALLEL_OPTIONS = {
 }
 PRINT_LOCK = threading.Lock()
 
+# Listener readiness / wait_pid tuning (not CLI — keep CLI unchanged)
+LISTENER_READY_TIMEOUT_SEC = 5.0
+LISTENER_READY_POLL_SEC = 0.05
+WAIT_PID_POLL_SEC = 0.05
+
+# SSH connection pool defaults (overridable via CLI)
+SSH_MAX_CONNECTIONS_PER_VM = 1
+SSH_MAX_CHANNELS_PER_CONNECTION = 4
+SSH_RECONNECT_ATTEMPTS = 2
+SSH_HEALTH_CHECK_INTERVAL_SEC = 30.0
+
+# Scheduler: max concurrent flows that may touch one VM in a single wave.
+# Aligns with typical pooled SSH channel budget (connections × channels).
+SCHEDULER_MAX_FLOWS_PER_VM = SSH_MAX_CONNECTIONS_PER_VM * SSH_MAX_CHANNELS_PER_CONNECTION
+
 
 def log_line(message):
     """Print one status line without interleaving it with another thread."""
@@ -174,6 +202,15 @@ def log_line(message):
 CLIENT_LOCKS = {}
 PORT_LOCKS = {}
 PORT_LOCKS_GUARD = threading.Lock()
+# Set in main(); used by run()/_open_exec_channel for ManagedSSHHandle clients.
+_SSH_MANAGER = None
+# Last build_waves metrics (for tests / end-of-plan logging).
+_LAST_SCHEDULER_METRICS = None
+# Execution backend: "ssh" (legacy Paramiko) or "agent" (guest HTTP agents).
+_EXECUTION_BACKEND = "ssh"
+_AGENT_POOL = None
+_BACKEND_METRICS = None
+_DIST_SCHEDULER = None
 
 
 def parse_vm_ips(raw_values, ip_file):
@@ -197,7 +234,11 @@ def parse_vm_ips(raw_values, ip_file):
 
 
 def connect(ip, user, password, key_file, ssh_timeout):
-    """Open an SSH session. Password and key are optional together."""
+    """Open an SSH session. Password and key are optional together.
+
+    Prefer SSHConnectionManager for production paths; this helper remains for
+    direct/legacy callers and compatibility.
+    """
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     kwargs = {"hostname": ip, "username": user, "timeout": ssh_timeout, "banner_timeout": ssh_timeout}
@@ -216,16 +257,33 @@ def connect(ip, user, password, key_file, ssh_timeout):
 def run(client, command, timeout):
     """Run a remote command and return exit code, stdout, stderr.
 
-    One SSH session is not safe to use from two threads at once, so commands
-    on the same VM take turns. The lock covers only the command, so several
-    flows can send traffic on that VM at the same time.
+    ManagedSSHHandle routes through the connection pool (bounded channels,
+    reconnect). Raw Paramiko clients keep the legacy CLIENT_LOCKS path used by
+    unit tests. Locks cover only channel open / command completion, never the
+    full multi-step flow.
     """
+    if isinstance(client, ManagedSSHHandle):
+        return client.manager.exec_command(client.host, command, timeout)
     with CLIENT_LOCKS[client]:
         _, stdout, stderr = client.exec_command(command, timeout=timeout)
         exit_code = stdout.channel.recv_exit_status()
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
     return exit_code, out, err
+
+
+def _open_exec_channel(client, command, channel_timeout):
+    """Open one exec channel; caller waits outside any short open lock."""
+    if isinstance(client, ManagedSSHHandle):
+        return client.manager.open_exec_channel(client.host, command, channel_timeout)
+    with CLIENT_LOCKS[client]:
+        transport = client.get_transport()
+        if transport is None or not transport.is_active():
+            raise RuntimeError("SSH transport is inactive")
+        channel = transport.open_session()
+        channel.settimeout(channel_timeout)
+        channel.exec_command(command)
+        return channel
 
 
 def dest_port_lock(ip, proto, port):
@@ -352,11 +410,14 @@ if proto == "udp":
     end = time.time() + duration
     sent = 0
     packets = 0
-    while time.time() < end:
+    # duration 0 => one datagram then close; otherwise send until end
+    while True:
         payload = next_payload()
         sock.sendto(payload, (dest, port))
         sent += len(payload)
         packets += 1
+        if duration <= 0 or time.time() >= end:
+            break
         time.sleep(0.01)
     sock.close()
     sys.stdout.write("proto udp src_port %s dst_port %s payload %s bytes_sent %s packets %s\n" % (
@@ -376,10 +437,13 @@ else:
     end = time.time() + duration
     sent = 0
     packets = 0
-    while time.time() < end:
+    # duration 0 => one write then close; otherwise write until end
+    while True:
         payload = next_payload()
         sent += sock.send(payload)
         packets += 1
+        if duration <= 0 or time.time() >= end:
+            break
     sock.close()
     sys.stdout.write("proto tcp src_port %s dst_port %s payload %s bytes_sent %s packets %s\n" % (
         src_port, port, payload_label, sent, packets))
@@ -395,16 +459,129 @@ def start_background(client, command, log_path):
     return int(out.strip().split()[-1])
 
 
-def wait_pid(client, pid, timeout):
-    """Block until the remote pid exits or the timeout elapses."""
+def _port_bound_check_command(proto, port):
+    """Shell snippet that exits 0 only if proto/port is bound on the guest."""
+    port = int(port)
+    if proto == "tcp":
+        # Require LISTEN — avoid matching unrelated established sockets.
+        return (
+            "(ss -H -ltn 'sport = :%(port)d' 2>/dev/null | grep -q .) || "
+            "(ss -H -ltn 2>/dev/null | grep -E -q ':%(port)d\\s') || "
+            "(netstat -ltn 2>/dev/null | grep -E -q ':%(port)d\\s+.*LISTEN')"
+        ) % {"port": port}
+    # UDP has no LISTEN state; require a UDP socket on the port.
+    return (
+        "(ss -H -uln 'sport = :%(port)d' 2>/dev/null | grep -q .) || "
+        "(ss -H -uln 2>/dev/null | grep -E -q ':%(port)d\\s') || "
+        "(netstat -uln 2>/dev/null | grep -E -q ':%(port)d\\s')"
+    ) % {"port": port}
+
+
+def wait_listener_ready(client, proto, port, pid, log_path, timeout=None, poll_interval=None):
+    """
+    Block until the remote listener process is alive AND the port is bound.
+    Returns seconds waited. Raises RuntimeError on process death or timeout.
+    """
+    timeout = LISTENER_READY_TIMEOUT_SEC if timeout is None else float(timeout)
+    poll_interval = LISTENER_READY_POLL_SEC if poll_interval is None else float(poll_interval)
+    timeout = max(0.05, timeout)
+    poll_interval = max(0.01, poll_interval)
+    port_check = _port_bound_check_command(proto, port)
+    # Process alive AND port bound (avoids false readiness from pid-only checks).
+    ready_cmd = (
+        "if ! kill -0 %(pid)d 2>/dev/null; then exit 2; fi; "
+        "if %(port_check)s; then exit 0; else exit 1; fi"
+    ) % {"pid": int(pid), "port_check": port_check}
+
+    started = time.time()
+    deadline = started + timeout
+    while time.time() < deadline:
+        code, _, _ = run(client, ready_cmd, timeout=15)
+        if code == 0:
+            return time.time() - started
+        if code == 2:
+            detail = read_remote_file(client, log_path).strip()
+            raise RuntimeError(
+                "listener exited before port was ready: %s" % (detail or "no log"))
+        time.sleep(poll_interval)
+
+    detail = read_remote_file(client, log_path).strip()
+    alive_code, _, _ = run(client, "kill -0 %d 2>/dev/null" % int(pid), timeout=15)
+    if alive_code != 0:
+        raise RuntimeError(
+            "listener exited before ready (timeout %.1fs): %s" % (timeout, detail or "no log"))
+    raise RuntimeError(
+        "listener pid %s alive but %s port %s not bound within %.1fs: %s" % (
+            pid, proto, port, timeout, detail or "no log"))
+
+
+def _wait_pid_poll(client, pid, timeout, poll_interval):
+    """Fallback: short-interval kill -0 polls (lock released between polls)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        code, _, _ = run(client, "kill -0 %s" % pid, timeout=15)
+        code, _, _ = run(client, "kill -0 %s 2>/dev/null" % pid, timeout=15)
         if code != 0:
             return True
-        time.sleep(1)
-    run(client, "kill %s" % pid, timeout=15)
+        time.sleep(poll_interval)
+    run(client, "kill %s 2>/dev/null || true" % pid, timeout=15)
     return False
+
+
+def wait_pid(client, pid, timeout, poll_interval=None):
+    """
+    Block until the remote pid exits or the timeout elapses.
+
+    Uses one SSH exec channel that polls on the guest, so the controller does
+    not open a new connection per check. The SSH open lock / channel slot is
+    held only for channel setup and while the wait channel is in flight;
+    waiting for exit/EOF does not hold the per-VM pool lock.
+    """
+    if not pid:
+        return True
+    timeout = max(0.1, float(timeout))
+    poll_interval = WAIT_PID_POLL_SEC if poll_interval is None else float(poll_interval)
+    poll_interval = max(0.01, poll_interval)
+    max_iters = max(1, int(timeout / poll_interval) + 1)
+
+    remote = (
+        "pid=%d; n=0; max=%d; "
+        "while kill -0 \"$pid\" 2>/dev/null; do "
+        "n=$((n+1)); "
+        "[ \"$n\" -ge \"$max\" ] && { kill \"$pid\" 2>/dev/null || true; exit 1; }; "
+        "sleep %.2f; "
+        "done; exit 0"
+    ) % (int(pid), max_iters, poll_interval)
+
+    try:
+        channel = _open_exec_channel(client, remote, timeout + 15)
+    except Exception:
+        return _wait_pid_poll(client, pid, timeout, poll_interval)
+
+    deadline = time.time() + timeout + 5
+    try:
+        while not channel.exit_status_ready():
+            if time.time() >= deadline:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+                run(client, "kill %s 2>/dev/null || true" % pid, timeout=15)
+                return False
+            time.sleep(min(poll_interval, 0.05))
+        status = channel.recv_exit_status()
+        try:
+            channel.recv(65535)
+            channel.recv_stderr(65535)
+        except Exception:
+            pass
+        return status == 0
+    except Exception:
+        try:
+            channel.close()
+        except Exception:
+            pass
+        run(client, "kill %s 2>/dev/null || true" % pid, timeout=15)
+        return False
 
 
 def stop_pid(client, pid):
@@ -417,28 +594,32 @@ def read_remote_file(client, path):
     return out if code == 0 else ""
 
 
-def start_server(client, python_bin, use_iperf, proto, port, ready_timeout):
-    """Listen on the destination VM. Return pid and log path."""
+def start_server(client, python_bin, use_iperf, proto, port, ready_timeout,
+                 ready_timeout_sec=None):
+    """
+    Listen on the destination VM.
+
+    Returns (pid, log_path, listener_ready_sec) where listener_ready_sec is the
+    time from process start until the port was observed bound.
+    """
     log_path = "/tmp/vm_flow_srv_%s_%s.log" % (proto, port)
     run(client, "rm -f %s" % shlex.quote(log_path), timeout=15)
-    
+
     # Kill any existing process on this port to prevent "Address already in use"
     proto_flag = "tcp" if proto == "tcp" else "udp"
     run(client, "fuser -k %s/%s 2>/dev/null || true" % (port, proto_flag), timeout=10)
     time.sleep(0.3)  # Give kernel time to release the port
-    
+
     if use_iperf:
         command = "iperf3 -s -1 -p %s" % port
     else:
         command = "%s -c %s %s %s %s" % (
             python_bin, shlex.quote(PYTHON_SERVER), proto, port, ready_timeout)
     pid = start_background(client, command, log_path)
-    time.sleep(1)
-    code, _, _ = run(client, "kill -0 %s" % pid, timeout=15)
-    if code != 0:
-        detail = read_remote_file(client, log_path).strip()
-        raise RuntimeError("server exited immediately: %s" % (detail or "no log"))
-    return pid, log_path
+    ready_sec = wait_listener_ready(
+        client, proto, port, pid, log_path,
+        timeout=LISTENER_READY_TIMEOUT_SEC if ready_timeout_sec is None else ready_timeout_sec)
+    return pid, log_path, ready_sec
 
 
 def start_client(client, python_bin, use_iperf, proto, dest_ip, port, duration, payload_mode, payload_min, payload_max, sport=0):
@@ -514,8 +695,61 @@ def _chunk(items, size):
     return [items[index:index + size] for index in range(0, len(items), size)]
 
 
-def _select_waves(jobs, width, join_keys):
-    """Pack jobs into waves. join_keys returns keys the job occupies, or None to skip it."""
+def _job_endpoints(job):
+    """Return (src_ip, dst_ip, proto, port, sport) from a job tuple."""
+    src, dst, proto, port = job[0], job[1], job[2], job[3]
+    sport = job[4] if len(job) > 4 else 0
+    return src["ip"], dst["ip"], proto, port, sport
+
+
+def _dest_port_key(job):
+    """Key matching dest_port_lock(ip, proto, port) — one listener per triple."""
+    _src_ip, dst_ip, proto, port, _sport = _job_endpoints(job)
+    return ("dport", dst_ip, proto, port)
+
+
+class SchedulerMetrics(object):
+    """Batch packing stats for one build_waves() call."""
+
+    def __init__(self, mode, requested_batch_size):
+        self.mode = mode
+        self.requested_batch_size = int(requested_batch_size)
+        self.actual_batch_sizes = []
+        self.unique_sources_per_batch = []
+        self.unique_destinations_per_batch = []
+        self.deferred_flows = 0
+        self.port_conflict_deferrals = 0
+        self.vm_capacity_deferrals = 0
+        self.scheduler_execution_sec = 0.0
+
+    def record_wave(self, wave):
+        self.actual_batch_sizes.append(len(wave))
+        srcs = {job[0]["ip"] for job in wave}
+        dsts = {job[1]["ip"] for job in wave}
+        self.unique_sources_per_batch.append(len(srcs))
+        self.unique_destinations_per_batch.append(len(dsts))
+
+    def snapshot(self):
+        sizes = self.actual_batch_sizes or [0]
+        return {
+            "mode": self.mode,
+            "requested_batch_size": self.requested_batch_size,
+            "batch_count": len(self.actual_batch_sizes),
+            "actual_batch_sizes": list(self.actual_batch_sizes),
+            "avg_batch_size": round(sum(sizes) / float(len(sizes)), 3),
+            "min_batch_size": min(sizes),
+            "max_batch_size": max(sizes),
+            "unique_sources_per_batch": list(self.unique_sources_per_batch),
+            "unique_destinations_per_batch": list(self.unique_destinations_per_batch),
+            "deferred_flows": self.deferred_flows,
+            "port_conflict_deferrals": self.port_conflict_deferrals,
+            "vm_capacity_deferrals": self.vm_capacity_deferrals,
+            "scheduler_execution_sec": round(self.scheduler_execution_sec, 4),
+        }
+
+
+def _select_waves(jobs, width, join_keys, metrics=None):
+    """Pack jobs into waves. join_keys returns keys, None, or ('defer', reason)."""
     remaining = list(jobs)
     waves = []
     while remaining:
@@ -525,121 +759,289 @@ def _select_waves(jobs, width, join_keys):
         for job in remaining:
             if len(wave) >= width:
                 deferred.append(job)
+                if metrics is not None:
+                    metrics.deferred_flows += 1
                 continue
             keys = join_keys(job, used)
-            if keys is None:
+            if keys is None or (isinstance(keys, tuple) and keys and keys[0] == "defer"):
                 deferred.append(job)
+                if metrics is not None:
+                    metrics.deferred_flows += 1
+                    reason = keys[1] if isinstance(keys, tuple) and len(keys) > 1 else None
+                    if reason == "port":
+                        metrics.port_conflict_deferrals += 1
+                    elif reason == "vm_capacity":
+                        metrics.vm_capacity_deferrals += 1
                 continue
             wave.append(job)
             used.update(keys)
         if not wave:
-            wave.append(deferred.pop(0))
+            # Progress guarantee: emit one deferred job alone (still subject to runtime locks).
+            forced = deferred.pop(0)
+            wave.append(forced)
+            if metrics is not None:
+                # That forced job was counted as deferred above; credit it back.
+                metrics.deferred_flows = max(0, metrics.deferred_flows - 1)
         waves.append(wave)
+        if metrics is not None:
+            metrics.record_wave(wave)
         remaining = deferred
     return waves
 
 
-def build_waves(mode, jobs, width):
-    """Group flows so concurrent ones match the selected schedule."""
-    if mode == "sequential" or width <= 1:
-        return [[job] for job in jobs]
-    if mode == "same_vm":
-        waves = []
-        for group in _group_in_order(jobs, lambda job: (job[0]["ip"], job[1]["ip"])):
-            waves.extend(_chunk(group, width))
-        return waves
-    if mode == "unique_vms":
-        def unique_vm_keys(job, used):
-            src_ip = job[0]["ip"]
-            dst_ip = job[1]["ip"]
-            if src_ip in used or dst_ip in used:
-                return None
-            return (src_ip, dst_ip)
-        return _select_waves(jobs, width, unique_vm_keys)
-    if mode == "fan_out":
-        waves = []
-        for group in _group_in_order(jobs, lambda job: job[0]["ip"]):
-            mixed = _interleave(group, lambda job: job[1]["ip"])
+def _vm_flow_count(used, ip):
+    """How many in-wave flows already touch this VM (used is a set of markers)."""
+    count = 0
+    prefix = ("vm_flow", ip)
+    for marker in used:
+        if isinstance(marker, tuple) and len(marker) == 3 and marker[:2] == prefix:
+            count = max(count, marker[2])
+    return count
 
-            def fan_out_keys(job, used):
-                dst_ip = job[1]["ip"]
-                if dst_ip in used:
-                    return None
-                return (dst_ip,)
-            waves.extend(_select_waves(mixed, width, fan_out_keys))
-        return waves
-    if mode == "fan_in":
-        waves = []
-        for group in _group_in_order(jobs, lambda job: job[1]["ip"]):
-            mixed = _interleave(group, lambda job: job[0]["ip"])
 
-            def fan_in_keys(job, used):
-                src_ip = job[0]["ip"]
-                port_key = ("port", job[2], job[3])
-                if src_ip in used or port_key in used:
-                    return None
-                return (src_ip, port_key)
-            waves.extend(_select_waves(mixed, width, fan_in_keys))
-        return waves
-    if mode == "spread":
-        return [_interleave(jobs, lambda job: (job[0]["ip"], job[1]["ip"]))]
-    if mode == "first_to_all":
-        mixed = _interleave(jobs, lambda job: job[1]["ip"])
+def _vm_capacity_keys(job, used, max_flows_per_vm):
+    """
+    Track per-VM in-wave flow counts via unique marker keys in the used set.
+    Returns (keys_to_add, defer_reason_or_None).
+    """
+    src_ip, dst_ip, _proto, _port, _sport = _job_endpoints(job)
+    keys = []
+    # If src and dst are the same IP, only consume one capacity slot.
+    endpoints = (src_ip,) if src_ip == dst_ip else (src_ip, dst_ip)
+    for ip in endpoints:
+        count = _vm_flow_count(used, ip)
+        if count >= max_flows_per_vm:
+            return None, "vm_capacity"
+        keys.append(("vm_flow", ip, count + 1))
+    return keys, None
 
-        def first_to_all_keys(job, used):
+
+def _fan_out_join_keys(job, used, max_flows_per_vm=SCHEDULER_MAX_FLOWS_PER_VM):
+    """
+    Fan-out packing (global):
+    - One listener per (dst_ip, proto, port) in a wave.
+    - A source may not target the same destination twice in one wave
+      (preserves "fan to several destinations", not duplicate dests).
+    - Bound concurrent flows per VM.
+    Multiple sources may share a wave when those rules allow (fixes 1:1
+    one-flow batches caused by packing each source group in isolation).
+    """
+    src_ip, dst_ip, _proto, _port, _sport = _job_endpoints(job)
+    port_key = _dest_port_key(job)
+    if port_key in used:
+        return ("defer", "port")
+    # Same source must not reuse a destination IP concurrently (classic fan_out).
+    src_dst_ip_key = ("fan_src_dst", src_ip, dst_ip)
+    if src_dst_ip_key in used:
+        return None
+    capacity_keys, reason = _vm_capacity_keys(job, used, max_flows_per_vm)
+    if reason:
+        return ("defer", reason)
+    return (port_key, src_dst_ip_key) + tuple(capacity_keys)
+
+
+def _fan_in_join_keys(job, used, max_flows_per_vm=SCHEDULER_MAX_FLOWS_PER_VM):
+    """Fan-in: unique sources into one dest wave; dest port unique; VM capacity."""
+    src_ip, dst_ip, proto, port, _sport = _job_endpoints(job)
+    port_key = _dest_port_key(job)
+    if port_key in used:
+        return ("defer", "port")
+    if ("fan_in_src", src_ip) in used:
+        return None
+    # One flow per (src,dst) in the wave.
+    if ("fan_pair", src_ip, dst_ip) in used:
+        return None
+    capacity_keys, reason = _vm_capacity_keys(job, used, max_flows_per_vm)
+    if reason:
+        return ("defer", reason)
+    return (port_key, ("fan_in_src", src_ip), ("fan_pair", src_ip, dst_ip)) + tuple(capacity_keys)
+
+
+def _port_aware_spread_keys(job, used, max_flows_per_vm=SCHEDULER_MAX_FLOWS_PER_VM):
+    """Allow any pair mix but never collide on dest listener or VM capacity."""
+    port_key = _dest_port_key(job)
+    if port_key in used:
+        return ("defer", "port")
+    capacity_keys, reason = _vm_capacity_keys(job, used, max_flows_per_vm)
+    if reason:
+        return ("defer", reason)
+    return (port_key,) + tuple(capacity_keys)
+
+
+def build_waves_fan_out_legacy(jobs, width):
+    """Pre-optimization fan_out: pack each source IP in isolation (for comparisons)."""
+    waves = []
+    for group in _group_in_order(jobs, lambda job: job[0]["ip"]):
+        mixed = _interleave(group, lambda job: job[1]["ip"])
+
+        def fan_out_keys(job, used):
             dst_ip = job[1]["ip"]
             if dst_ip in used:
                 return None
             return (dst_ip,)
-        return _select_waves(mixed, width, first_to_all_keys)
-    if mode == "all_to_first":
+        waves.extend(_select_waves(mixed, width, fan_out_keys))
+    return waves
+
+
+def build_waves(mode, jobs, width, max_flows_per_vm=None):
+    """Group flows so concurrent ones match the selected schedule."""
+    global _LAST_SCHEDULER_METRICS
+    started = time.time()
+    if max_flows_per_vm is None:
+        max_flows_per_vm = SCHEDULER_MAX_FLOWS_PER_VM
+    metrics = SchedulerMetrics(mode, width)
+
+    if mode == "sequential" or width <= 1:
+        waves = [[job] for job in jobs]
+        for wave in waves:
+            metrics.record_wave(wave)
+    elif mode == "same_vm":
+        waves = []
+        for group in _group_in_order(jobs, lambda job: (job[0]["ip"], job[1]["ip"])):
+            waves.extend(_chunk(group, width))
+        for wave in waves:
+            metrics.record_wave(wave)
+    elif mode == "unique_vms":
+        def unique_vm_keys(job, used):
+            src_ip = job[0]["ip"]
+            dst_ip = job[1]["ip"]
+            port_key = _dest_port_key(job)
+            if port_key in used:
+                return ("defer", "port")
+            if src_ip in used or dst_ip in used:
+                return None
+            return (src_ip, dst_ip, port_key)
+        waves = _select_waves(jobs, width, unique_vm_keys, metrics=metrics)
+    elif mode == "fan_out":
+        # Interleave across sources and destinations so 1:1 pairs pack densely
+        # instead of emitting one-flow batches per source group.
+        if _DIST_SCHEDULER is not None:
+            waves = _DIST_SCHEDULER.build_waves("fan_out", jobs, width, shuffle=False)
+            for wave in waves:
+                metrics.record_wave(wave)
+        else:
+            mixed = _interleave(jobs, lambda job: (job[0]["ip"], job[1]["ip"]))
+
+            def fan_out_keys(job, used):
+                return _fan_out_join_keys(job, used, max_flows_per_vm=max_flows_per_vm)
+            waves = _select_waves(mixed, width, fan_out_keys, metrics=metrics)
+    elif mode == "fan_in":
+        mixed = _interleave(jobs, lambda job: (job[1]["ip"], job[0]["ip"]))
+
+        def fan_in_keys(job, used):
+            return _fan_in_join_keys(job, used, max_flows_per_vm=max_flows_per_vm)
+        waves = _select_waves(mixed, width, fan_in_keys, metrics=metrics)
+    elif mode == "spread":
+        mixed = _interleave(jobs, lambda job: (job[0]["ip"], job[1]["ip"]))
+
+        def spread_keys(job, used):
+            return _port_aware_spread_keys(job, used, max_flows_per_vm=max_flows_per_vm)
+        waves = _select_waves(mixed, width, spread_keys, metrics=metrics)
+    elif mode == "first_to_all":
+        mixed = _interleave(jobs, lambda job: job[1]["ip"])
+
+        def first_to_all_keys(job, used):
+            # Hub source fans out: unique dest IPs + dest port uniqueness.
+            dst_ip = job[1]["ip"]
+            port_key = _dest_port_key(job)
+            if port_key in used:
+                return ("defer", "port")
+            if ("dst_ip", dst_ip) in used:
+                return None
+            capacity_keys, reason = _vm_capacity_keys(job, used, max_flows_per_vm)
+            if reason:
+                return ("defer", reason)
+            return (port_key, ("dst_ip", dst_ip)) + tuple(capacity_keys)
+        waves = _select_waves(mixed, width, first_to_all_keys, metrics=metrics)
+    elif mode == "all_to_first":
         mixed = _interleave(jobs, lambda job: job[0]["ip"])
 
         def all_to_first_keys(job, used):
             src_ip = job[0]["ip"]
-            if src_ip in used:
+            port_key = _dest_port_key(job)
+            if port_key in used:
+                return ("defer", "port")
+            if ("src_ip", src_ip) in used:
                 return None
-            return (src_ip,)
-        return _select_waves(mixed, width, all_to_first_keys)
-    if mode == "randomized_mesh":
-        shuffled = list(jobs)
-        random.shuffle(shuffled)
-        return _chunk(shuffled, width)
-    if mode == "client_server_pair":
+            capacity_keys, reason = _vm_capacity_keys(job, used, max_flows_per_vm)
+            if reason:
+                return ("defer", reason)
+            return (port_key, ("src_ip", src_ip)) + tuple(capacity_keys)
+        waves = _select_waves(mixed, width, all_to_first_keys, metrics=metrics)
+    elif mode == "randomized_mesh":
+        # Preserve random diversity order, but pack with dest-port + per-VM
+        # capacity awareness to avoid unnecessary in-batch serialization.
+        if _DIST_SCHEDULER is not None:
+            waves = _DIST_SCHEDULER.build_waves(
+                "randomized_mesh", jobs, width, shuffle=True)
+            for wave in waves:
+                metrics.record_wave(wave)
+        else:
+            shuffled = list(jobs)
+            random.shuffle(shuffled)
+
+            def mesh_keys(job, used):
+                return _port_aware_spread_keys(
+                    job, used, max_flows_per_vm=max_flows_per_vm)
+            waves = _select_waves(shuffled, width, mesh_keys, metrics=metrics)
+    elif mode == "client_server_pair":
         if not jobs:
-            return []
-        vm_list = sorted({job[0]["ip"] for job in jobs} | {job[1]["ip"] for job in jobs})
-        midpoint = max(1, len(vm_list) // 2)
-        clients = set(vm_list[:midpoint])
-        servers = set(vm_list[midpoint:])
-        filtered = [job for job in jobs if job[0]["ip"] in clients and job[1]["ip"] in servers]
-        if not filtered:
-            filtered = list(jobs)
-        return _chunk(filtered, width)
-    if mode == "port_scan_burst":
+            waves = []
+        else:
+            vm_list = sorted({job[0]["ip"] for job in jobs} | {job[1]["ip"] for job in jobs})
+            midpoint = max(1, len(vm_list) // 2)
+            clients = set(vm_list[:midpoint])
+            servers = set(vm_list[midpoint:])
+            filtered = [job for job in jobs if job[0]["ip"] in clients and job[1]["ip"] in servers]
+            if not filtered:
+                filtered = list(jobs)
+            waves = _chunk(filtered, width)
+        for wave in waves:
+            metrics.record_wave(wave)
+    elif mode == "port_scan_burst":
         waves = []
         for group in _group_in_order(jobs, lambda job: (job[0]["ip"], job[1]["ip"])):
             mixed = _interleave(group, lambda job: job[3])
             waves.extend(_chunk(mixed, width))
-        return waves
-    if mode == "nn":
-        # For nn mode, jobs are already prepared with all combinations.
-        # We just need to chunk them into waves.
-        return _chunk(jobs, width)
-    sys.exit("Unknown parallel mode %r. Choose one of: %s" % (
-        mode, ", ".join(PARALLEL_OPTIONS)))
+        for wave in waves:
+            metrics.record_wave(wave)
+    elif mode == "nn":
+        waves = _chunk(jobs, width)
+        for wave in waves:
+            metrics.record_wave(wave)
+    else:
+        sys.exit("Unknown parallel mode %r. Choose one of: %s" % (
+            mode, ", ".join(PARALLEL_OPTIONS)))
+
+    metrics.scheduler_execution_sec = time.time() - started
+    _LAST_SCHEDULER_METRICS = metrics
+    return waves
+
+
+def wave_has_dest_port_conflict(wave):
+    """True if two jobs in the wave share the same dest_port_lock key."""
+    seen = set()
+    for job in wave:
+        key = _dest_port_key(job)
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
 
 
 def flow_once(src, dst, python_bins, iperf_ok, proto, port, duration, payload_mode, payload_min, payload_max, traffic, sport=0):
     """One direction: server on dst, client on src."""
     with dest_port_lock(dst["ip"], proto, port):
+        if _EXECUTION_BACKEND == "agent":
+            return _flow_once_agent(
+                src, dst, proto, port, duration, payload_mode, payload_min, payload_max, sport)
         return _flow_once(
             src, dst, python_bins, iperf_ok, proto, port, duration,
             payload_mode, payload_min, payload_max, traffic, sport)
 
 
 def _flow_once(src, dst, python_bins, iperf_ok, proto, port, duration, payload_mode, payload_min, payload_max, traffic, sport=0):
-    """Run one flow. SSH on a VM is serialized; the traffic itself overlaps."""
+    """Run one flow via legacy Paramiko SSH. Traffic itself overlaps across VMs."""
     use_iperf = traffic == "iperf3" or (traffic == "auto" and iperf_ok[src["ip"]] and iperf_ok[dst["ip"]])
     if traffic == "iperf3" and not use_iperf:
         raise RuntimeError("iperf3 is missing on %s or %s" % (src["ip"], dst["ip"]))
@@ -650,10 +1052,18 @@ def _flow_once(src, dst, python_bins, iperf_ok, proto, port, duration, payload_m
         size = "iperf3 default block"
     else:
         size = payload_label(payload_mode, payload_min, payload_max)
-    ready_timeout = duration + 20
+    ready_timeout = max(duration, 0) + 20
     server_pid = None
     client_pid = None
     logged = False
+    timings = {
+        "listener_startup_sec": None,
+        "listener_ready_sec": None,
+        "client_startup_sec": None,
+        "process_completion_sec": None,
+        "cleanup_sec": None,
+        "flow_execution_sec": None,
+    }
     result = {
         "src": src["ip"],
         "dst": dst["ip"],
@@ -667,29 +1077,303 @@ def _flow_once(src, dst, python_bins, iperf_ok, proto, port, duration, payload_m
         "server_log": "",
         "finished": False,
         "error": "",
+        "timings": timings,
     }
+    flow_started = time.time()
     try:
-        server_pid, server_log = start_server(
+        t0 = time.time()
+        server_pid, server_log, listener_ready_sec = start_server(
             dst["client"], python_bins[dst["ip"]], use_iperf, proto, port, ready_timeout)
+        timings["listener_startup_sec"] = round(time.time() - t0, 4)
+        timings["listener_ready_sec"] = round(listener_ready_sec, 4)
+
+        t0 = time.time()
         client_pid, client_log = start_client(
             src["client"], python_bins[src["ip"]], use_iperf, proto, dst["ip"], port, duration,
             payload_mode, payload_min, payload_max, sport)
+        timings["client_startup_sec"] = round(time.time() - t0, 4)
+        # Actual flow start: client process is up (not merely "SSH command submitted").
+        if _BACKEND_METRICS is not None:
+            _BACKEND_METRICS.record_flow_started()
+
         result["src_port"] = read_source_port(src["client"], client_log)
         src_port_text = result["src_port"] if result["src_port"] else "?"
         log_line("%s %s:%s -> %s:%s  %s  duration=%ss" % (
             proto.upper(), src["ip"], src_port_text, dst["ip"], port, size, duration))
         logged = True
-        result["finished"] = wait_pid(src["client"], client_pid, duration + 25)
+
+        t0 = time.time()
+        result["finished"] = wait_pid(src["client"], client_pid, max(duration, 0) + 25)
+        timings["process_completion_sec"] = round(time.time() - t0, 4)
+
+        t0 = time.time()
         result["client_log"] = read_remote_file(src["client"], client_log).strip()
         result["server_log"] = read_remote_file(dst["client"], server_log).strip()
+        stop_pid(dst["client"], server_pid)
+        stop_pid(src["client"], client_pid)
+        server_pid = None
+        client_pid = None
+        timings["cleanup_sec"] = round(time.time() - t0, 4)
+        if _BACKEND_METRICS is not None:
+            if result["finished"] and not result["error"]:
+                _BACKEND_METRICS.record_flow_completed()
+            else:
+                _BACKEND_METRICS.record_flow_failed()
     except Exception as exc:
         result["error"] = str(exc)
+        if _BACKEND_METRICS is not None:
+            _BACKEND_METRICS.record_flow_failed()
         if not logged:
             log_line("%s %s:? -> %s:%s  %s  duration=%ss  error=%s" % (
                 proto.upper(), src["ip"], dst["ip"], port, size, duration, exc))
     finally:
+        t0 = time.time()
         stop_pid(dst["client"], server_pid)
         stop_pid(src["client"], client_pid)
+        if timings["cleanup_sec"] is None:
+            timings["cleanup_sec"] = round(time.time() - t0, 4)
+        else:
+            timings["cleanup_sec"] = round(timings["cleanup_sec"] + (time.time() - t0), 4)
+        timings["flow_execution_sec"] = round(time.time() - flow_started, 4)
+        log_line(
+            "TIMING %s %s->%s:%s listener=%.3fs ready=%.3fs client=%.3fs wait=%.3fs cleanup=%.3fs total=%.3fs" % (
+                proto.upper(), src["ip"], dst["ip"], port,
+                timings["listener_startup_sec"] or 0.0,
+                timings["listener_ready_sec"] or 0.0,
+                timings["client_startup_sec"] or 0.0,
+                timings["process_completion_sec"] or 0.0,
+                timings["cleanup_sec"] or 0.0,
+                timings["flow_execution_sec"] or 0.0))
+    return result
+
+
+def _flow_once_agent(src, dst, proto, port, duration, payload_mode, payload_min, payload_max, sport=0,
+                     cycle_number=None):
+    """
+    Run one flow via persistent guest agents (HTTP job API).
+
+    Lifecycle accounting:
+      submitted  — POST /v1/jobs returned (not a flow start)
+      accepted   — agent state ACCEPTED/CREATED
+      started    — send job reaches RUNNING (actual traffic)
+      completed  — send COMPLETED (and listen not FAILED)
+      failed     — terminal failure / agent unavailable
+    """
+    pool = _AGENT_POOL
+    metrics = _BACKEND_METRICS
+    if pool is None:
+        raise RuntimeError("agent pool is not initialized")
+
+    size = payload_label(payload_mode, payload_min, payload_max)
+    tool = "python"
+    timeout_sec = float(max(duration, 0) + 30)
+    listen_id = AgentPool.new_job_id("listen")
+    send_id = AgentPool.new_job_id("send")
+    listen_job = None
+    send_job = None
+    logged = False
+    flow_start_recorded = False
+
+    timings = {
+        "listener_startup_sec": None,
+        "listener_ready_sec": None,
+        "client_startup_sec": None,
+        "process_completion_sec": None,
+        "cleanup_sec": None,
+        "flow_execution_sec": None,
+        "listen_submit_sec": None,
+        "send_submit_sec": None,
+    }
+    result = {
+        "src": src["ip"],
+        "dst": dst["ip"],
+        "proto": proto.upper(),
+        "tool": tool,
+        "port": port,
+        "src_port": None,
+        "payload": size,
+        "duration": duration,
+        "client_log": "",
+        "server_log": "",
+        "finished": False,
+        "error": "",
+        "timings": timings,
+        "execution_backend": "agent",
+        "agent_listen_job_id": listen_id,
+        "agent_send_job_id": send_id,
+        "lifecycle": {
+            "listen_submitted": False,
+            "listen_accepted": False,
+            "send_submitted": False,
+            "send_accepted": False,
+            "flow_started": False,
+            "flow_completed": False,
+            "flow_failed": False,
+        },
+    }
+    if cycle_number is not None:
+        result["cycle_number"] = cycle_number
+        result["keepalive_mode"] = True
+
+    flow_started_at = time.time()
+    try:
+        if pool.is_unavailable(dst["ip"]) or pool.is_unavailable(src["ip"]):
+            raise AgentUnavailableError(
+                "agent unavailable for %s or %s" % (src["ip"], dst["ip"]))
+
+        # --- listen (destination) ---
+        t0 = time.time()
+        listen_body = {
+            "job_id": listen_id,
+            "role": "listen",
+            "proto": proto,
+            "port": int(port),
+            "duration_sec": 0,  # wait up to timeout_sec for peer traffic
+            "payload_mode": payload_mode,
+            "payload_min": int(payload_min),
+            "payload_max": int(payload_max),
+            "timeout_sec": timeout_sec,
+            "bind_ip": "0.0.0.0",
+        }
+        listen_job, _created, submit_lat = pool.submit_job(dst["ip"], listen_body)
+        result["lifecycle"]["listen_submitted"] = True
+        timings["listen_submit_sec"] = round(submit_lat, 4)
+        state = str(listen_job.get("state", "")).upper()
+        if state in ("CREATED", "ACCEPTED", "RUNNING"):
+            result["lifecycle"]["listen_accepted"] = True
+        timings["listener_startup_sec"] = round(time.time() - t0, 4)
+
+        t0 = time.time()
+        listen_job = pool.wait_job(
+            dst["ip"], listen_id, ("RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"),
+            timeout_sec=min(15.0, timeout_sec))
+        timings["listener_ready_sec"] = round(time.time() - t0, 4)
+        if str(listen_job.get("state", "")).upper() not in ("RUNNING", "COMPLETED"):
+            raise RuntimeError("listen job not ready: %s" % listen_job.get("state"))
+
+        # --- send (source) ---
+        t0 = time.time()
+        send_body = {
+            "job_id": send_id,
+            "role": "send",
+            "proto": proto,
+            "port": int(port),
+            "peer_ip": dst["ip"],
+            "duration_sec": int(duration),
+            "payload_mode": payload_mode,
+            "payload_min": int(payload_min),
+            "payload_max": int(payload_max),
+            "timeout_sec": timeout_sec,
+            "sport": int(sport or 0),
+            "bind_ip": "0.0.0.0",
+        }
+        send_job, _created, submit_lat = pool.submit_job(src["ip"], send_body)
+        result["lifecycle"]["send_submitted"] = True
+        timings["send_submit_sec"] = round(submit_lat, 4)
+        if str(send_job.get("state", "")).upper() in ("CREATED", "ACCEPTED", "RUNNING", "COMPLETED"):
+            result["lifecycle"]["send_accepted"] = True
+        timings["client_startup_sec"] = round(time.time() - t0, 4)
+
+        send_job = pool.wait_job(
+            src["ip"], send_id, ("RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"),
+            timeout_sec=min(15.0, timeout_sec))
+        if str(send_job.get("state", "")).upper() in ("RUNNING", "COMPLETED"):
+            result["lifecycle"]["flow_started"] = True
+            flow_start_recorded = True
+            if metrics is not None:
+                metrics.record_flow_started()
+
+        result["src_port"] = (send_job.get("result") or {}).get("src_port")
+        src_port_text = result["src_port"] if result["src_port"] else "?"
+        if cycle_number is None:
+            log_line("%s %s:%s -> %s:%s  %s  duration=%ss  backend=agent" % (
+                proto.upper(), src["ip"], src_port_text, dst["ip"], port, size, duration))
+        else:
+            log_line("%s %s:%s -> %s:%s  %s  duration=%ss  cycle=%d  backend=agent" % (
+                proto.upper(), src["ip"], src_port_text, dst["ip"], port, size, duration, cycle_number))
+        logged = True
+
+        t0 = time.time()
+        send_job = pool.wait_job(
+            src["ip"], send_id, ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"),
+            timeout_sec=timeout_sec)
+        timings["process_completion_sec"] = round(time.time() - t0, 4)
+
+        # Best-effort: wait for listen to finish receiving
+        try:
+            listen_job = pool.wait_job(
+                dst["ip"], listen_id, ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"),
+                timeout_sec=min(10.0, timeout_sec))
+        except Exception:
+            listen_job = pool.get_job(dst["ip"], listen_id)
+
+        send_state = str(send_job.get("state", "")).upper()
+        listen_state = str((listen_job or {}).get("state", "")).upper()
+        send_result = send_job.get("result") or {}
+        listen_result = (listen_job or {}).get("result") or {}
+        result["src_port"] = send_result.get("src_port", result["src_port"])
+        result["client_log"] = (
+            "agent_send state=%s bytes_sent=%s packets_sent=%s note=%s" % (
+                send_state, send_result.get("bytes_sent"), send_result.get("packets_sent"),
+                send_result.get("note", "")))
+        result["server_log"] = (
+            "agent_listen state=%s bytes_received=%s packets_received=%s" % (
+                listen_state, listen_result.get("bytes_received"),
+                listen_result.get("packets_received")))
+        if send_result.get("bytes_sent") is not None:
+            result["bytes_sent"] = send_result.get("bytes_sent")
+        if listen_result.get("bytes_received") is not None:
+            result["bytes_received"] = listen_result.get("bytes_received")
+
+        if send_state == "COMPLETED":
+            result["finished"] = True
+            result["lifecycle"]["flow_completed"] = True
+            if metrics is not None:
+                metrics.record_flow_completed()
+        else:
+            result["error"] = "send job %s" % send_state
+            result["lifecycle"]["flow_failed"] = True
+            if metrics is not None:
+                metrics.record_flow_failed()
+
+    except (AgentUnavailableError, AgentClientError, Exception) as exc:
+        result["error"] = str(exc)
+        result["lifecycle"]["flow_failed"] = True
+        if metrics is not None and not result["lifecycle"].get("flow_completed"):
+            # Only count failure once; avoid double-count if already recorded
+            if not result.get("_failed_counted"):
+                metrics.record_flow_failed()
+                result["_failed_counted"] = True
+        if isinstance(exc, AgentUnavailableError):
+            for ip in (src["ip"], dst["ip"]):
+                pool.mark_unavailable(ip, str(exc))
+        if not logged:
+            log_line("%s %s:? -> %s:%s  %s  duration=%ss  backend=agent error=%s" % (
+                proto.upper(), src["ip"], dst["ip"], port, size, duration, exc))
+    finally:
+        t0 = time.time()
+        for ip, jid in ((dst["ip"], listen_id), (src["ip"], send_id)):
+            try:
+                if jid:
+                    st = pool.get_job(ip, jid)
+                    if str(st.get("state", "")).upper() not in (
+                            "COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
+                        pool.cancel_job(ip, jid)
+            except Exception:
+                pass
+        timings["cleanup_sec"] = round(time.time() - t0, 4)
+        timings["flow_execution_sec"] = round(time.time() - flow_started_at, 4)
+        log_line(
+            "TIMING %s %s->%s:%s backend=agent listener=%.3fs ready=%.3fs client=%.3fs "
+            "wait=%.3fs cleanup=%.3fs total=%.3fs" % (
+                proto.upper(), src["ip"], dst["ip"], port,
+                timings["listener_startup_sec"] or 0.0,
+                timings["listener_ready_sec"] or 0.0,
+                timings["client_startup_sec"] or 0.0,
+                timings["process_completion_sec"] or 0.0,
+                timings["cleanup_sec"] or 0.0,
+                timings["flow_execution_sec"] or 0.0))
+        result.pop("_failed_counted", None)
     return result
 
 
@@ -698,6 +1382,11 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
     Run one flow cycle with connection persistence.
     For keep-alive mode: minimizes connection dropout by immediately reconnecting.
     """
+    if _EXECUTION_BACKEND == "agent":
+        return _flow_once_agent(
+            src, dst, proto, port, duration, payload_mode, payload_min, payload_max, sport,
+            cycle_number=cycle_number)
+
     # In persistent mode, we run _flow_once but with minimal gap before next cycle
     # The keepalive_interval sleep happens OUTSIDE this function in the worker loop
     # This ensures connections are re-established quickly after sleep completes
@@ -714,7 +1403,7 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
     else:
         size = payload_label(payload_mode, payload_min, payload_max)
     
-    ready_timeout = duration + 20
+    ready_timeout = max(duration, 0) + 20
     server_pid = None
     client_pid = None
     logged = False
@@ -736,12 +1425,29 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
         "keepalive_mode": True
     }
     
+    timings = {
+        "listener_startup_sec": None,
+        "listener_ready_sec": None,
+        "client_startup_sec": None,
+        "process_completion_sec": None,
+        "cleanup_sec": None,
+        "flow_execution_sec": None,
+    }
+    result["timings"] = timings
+    flow_started = time.time()
     try:
-        server_pid, server_log = start_server(
+        t0 = time.time()
+        server_pid, server_log, listener_ready_sec = start_server(
             dst["client"], python_bins[dst["ip"]], use_iperf, proto, port, ready_timeout)
+        timings["listener_startup_sec"] = round(time.time() - t0, 4)
+        timings["listener_ready_sec"] = round(listener_ready_sec, 4)
+
+        t0 = time.time()
         client_pid, client_log = start_client(
             src["client"], python_bins[src["ip"]], use_iperf, proto, dst["ip"], port, duration,
             payload_mode, payload_min, payload_max, sport)
+        timings["client_startup_sec"] = round(time.time() - t0, 4)
+
         result["src_port"] = read_source_port(src["client"], client_log)
         src_port_text = result["src_port"] if result["src_port"] else "?"
         
@@ -750,7 +1456,11 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
             proto.upper(), src["ip"], src_port_text, dst["ip"], port, size, duration, cycle_number))
         logged = True
         
-        result["finished"] = wait_pid(src["client"], client_pid, duration + 25)
+        t0 = time.time()
+        result["finished"] = wait_pid(src["client"], client_pid, max(duration, 0) + 25)
+        timings["process_completion_sec"] = round(time.time() - t0, 4)
+
+        t0 = time.time()
         result["client_log"] = read_remote_file(src["client"], client_log).strip()
         result["server_log"] = read_remote_file(dst["client"], server_log).strip()
         
@@ -763,6 +1473,11 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
             bytes_match = re.search(r'bytes_received (\d+)', result["server_log"])
             if bytes_match:
                 result["bytes_received"] = int(bytes_match.group(1))
+        stop_pid(dst["client"], server_pid)
+        stop_pid(src["client"], client_pid)
+        server_pid = None
+        client_pid = None
+        timings["cleanup_sec"] = round(time.time() - t0, 4)
                 
     except Exception as exc:
         result["error"] = str(exc)
@@ -770,8 +1485,14 @@ def _flow_once_persistent(src, dst, python_bins, iperf_ok, proto, port, duration
             log_line("%s %s:? -> %s:%s  %s  duration=%ss  cycle=%d  error=%s" % (
                 proto.upper(), src["ip"], dst["ip"], port, size, duration, cycle_number, exc))
     finally:
+        t0 = time.time()
         stop_pid(dst["client"], server_pid)
         stop_pid(src["client"], client_pid)
+        if timings.get("cleanup_sec") is None:
+            timings["cleanup_sec"] = round(time.time() - t0, 4)
+        else:
+            timings["cleanup_sec"] = round(timings["cleanup_sec"] + (time.time() - t0), 4)
+        timings["flow_execution_sec"] = round(time.time() - flow_started, 4)
     
     return result
 
@@ -912,8 +1633,42 @@ def main():
                         help="Smallest random write. Default: %s" % PAYLOAD_RANDOM_MIN)
     parser.add_argument("--payload-max", type=int, default=PAYLOAD_RANDOM_MAX,
                         help="Largest random write. Default: %s" % PAYLOAD_RANDOM_MAX)
-    parser.add_argument("--duration", type=int, default=1, help="Seconds of traffic per flow")
+    parser.add_argument("--duration", type=int, default=1,
+                        help="Seconds of traffic per flow (0 = one write then close)")
     parser.add_argument("--timeout", type=int, default=20, help="SSH connection timeout in seconds")
+    parser.add_argument("--ssh-max-connections-per-vm", type=int, default=SSH_MAX_CONNECTIONS_PER_VM,
+                        help="Max pooled SSH TCP connections per VM. Default: %s" % SSH_MAX_CONNECTIONS_PER_VM)
+    parser.add_argument("--ssh-max-channels-per-connection", type=int,
+                        default=SSH_MAX_CHANNELS_PER_CONNECTION,
+                        help="Max concurrent exec channels per SSH connection "
+                             "(respect sshd MaxSessions). Default: %s" % SSH_MAX_CHANNELS_PER_CONNECTION)
+    parser.add_argument("--ssh-reconnect-attempts", type=int, default=SSH_RECONNECT_ATTEMPTS,
+                        help="Reconnect attempts after a dead transport. Default: %s" % SSH_RECONNECT_ATTEMPTS)
+    parser.add_argument("--execution-backend", choices=("ssh", "agent"), default="ssh",
+                        help="ssh = legacy Paramiko per-VM exec (default). "
+                             "agent = persistent guest HTTP traffic agents.")
+    parser.add_argument("--agent-token", default=os.environ.get("IPFIX_AGENT_TOKEN", ""),
+                        help="Bearer token for guest agents (or $IPFIX_AGENT_TOKEN)")
+    parser.add_argument("--agent-port", type=int, default=int(os.environ.get("IPFIX_AGENT_PORT", "8743")),
+                        help="Guest agent HTTP port. Default: 8743")
+    parser.add_argument("--agent-url-map", default="",
+                        help="Optional JSON file mapping VM IP -> agent base URL "
+                             "(for lab/port-forward setups)")
+    parser.add_argument(
+        "--agent-comm",
+        choices=("asyncio", "threads"),
+        default=os.environ.get("IPFIX_AGENT_COMM", "asyncio"),
+        help="Controller↔agent HTTP transport: asyncio (default, measured faster "
+             "for hundreds of agents) or threads (legacy keep-alive pool).",
+    )
+    parser.add_argument("--global-concurrency", type=int, default=None,
+                        help="Distributed scheduler global in-flight flow cap "
+                             "(default: --thread-count or mode thread count)")
+    parser.add_argument("--per-vm-concurrency", type=int, default=SCHEDULER_MAX_FLOWS_PER_VM,
+                        help="Max concurrent flows touching one VM. Default: %s" %
+                             SCHEDULER_MAX_FLOWS_PER_VM)
+    parser.add_argument("--scheduler-admit-timeout", type=float, default=30.0,
+                        help="Seconds to wait for capacity/port lease before failing a flow")
     parser.add_argument("--traffic", choices=("auto", "iperf3", "python"), default="auto",
                         help="auto uses iperf3 when both VMs have it, otherwise Python sockets")
     parser.add_argument("--parallel-mode", default=PARALLEL_MODE, choices=tuple(PARALLEL_OPTIONS),
@@ -934,8 +1689,10 @@ def main():
     parser.add_argument("--loop-interval", type=int, default=30,
                         help="Recurring mode: seconds to wait between injection cycles (default: 30)")
     parser.add_argument("--rate", type=float, default=0.0,
-                        help="Injection rate limit in flows/sec. 0 = unlimited. "
-                             "Uses a token-bucket: sleeps between batches to maintain the target rate.")
+                        help="Desired flow-start rate in flows/sec (0 = unlimited). "
+                             "Paces individual flow starts independently of batch completion.")
+    parser.add_argument("--rate-burst", type=float, default=None,
+                        help="Token-bucket burst capacity for --rate (default: max(1, rate))")
     args = parser.parse_args()
 
     if args.parallel_mode not in PARALLEL_OPTIONS:
@@ -947,8 +1704,8 @@ def main():
     if not parallel:
         thread_count = 1
 
-    if args.duration < 1 or args.duration > 600:
-        sys.exit("--duration must be between 1 and 600")
+    if args.duration < 0 or args.duration > 600:
+        sys.exit("--duration must be between 0 and 600 (0 = one write then close)")
     if args.payload_mode == "fixed":
         if not 1 <= args.payload <= 60000:
             sys.exit("--payload must be between 1 and 60000")
@@ -982,18 +1739,94 @@ def main():
         sys.exit("--keepalive-interval must be 0 or greater")
     if args.duration_limit is not None and args.duration_limit < 1:
         sys.exit("--duration-limit must be at least 1")
-    if not args.ssh_password and not args.ssh_key:
+    if args.execution_backend == "ssh" and not args.ssh_password and not args.ssh_key:
         sys.exit("Pass --ssh-password or --ssh-key (or set $VM_SSH_PASSWORD)")
+    if args.execution_backend == "agent" and not args.agent_token:
+        sys.exit("Pass --agent-token (or set $IPFIX_AGENT_TOKEN) for --execution-backend agent")
+    if args.ssh_max_connections_per_vm < 1:
+        sys.exit("--ssh-max-connections-per-vm must be at least 1")
+    if args.ssh_max_channels_per_connection < 1:
+        sys.exit("--ssh-max-channels-per-connection must be at least 1")
+    if args.ssh_reconnect_attempts < 0:
+        sys.exit("--ssh-reconnect-attempts must be 0 or greater")
+    if args.agent_port < 1 or args.agent_port > 65535:
+        sys.exit("--agent-port must be between 1 and 65535")
+
+    if args.per_vm_concurrency < 1:
+        sys.exit("--per-vm-concurrency must be at least 1")
+    if args.scheduler_admit_timeout < 0:
+        sys.exit("--scheduler-admit-timeout must be 0 or greater")
+    if args.rate < 0:
+        sys.exit("--rate must be 0 or greater")
+    if args.rate_burst is not None and args.rate_burst < 1:
+        sys.exit("--rate-burst must be at least 1")
+
+    global _SSH_MANAGER, _EXECUTION_BACKEND, _AGENT_POOL, _BACKEND_METRICS, _DIST_SCHEDULER
+    _EXECUTION_BACKEND = args.execution_backend
+    _BACKEND_METRICS = BackendMetrics(backend=args.execution_backend)
+
+    global_conc = args.global_concurrency if args.global_concurrency is not None else thread_count
+    if global_conc < 1:
+        sys.exit("--global-concurrency must be at least 1")
+    dist_scheduler = DistributedScheduler(
+        global_concurrency=global_conc,
+        default_per_vm_concurrency=args.per_vm_concurrency,
+        admit_timeout_sec=args.scheduler_admit_timeout,
+    )
+    _DIST_SCHEDULER = dist_scheduler
+
+    url_map = {}
+    if args.agent_url_map:
+        with open(args.agent_url_map, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            sys.exit("--agent-url-map must be a JSON object of ip -> url")
+        url_map = {str(k): str(v) for k, v in loaded.items()}
+
+    agent_pool = None
+    if args.execution_backend == "agent":
+        agent_pool = create_agent_pool(
+            comm=args.agent_comm,
+            token=args.agent_token,
+            default_port=args.agent_port,
+            timeout=float(args.timeout),
+            url_map=url_map,
+            metrics=_BACKEND_METRICS,
+        )
+        _AGENT_POOL = agent_pool
+        log_line("agent communication mode=%s" % args.agent_comm)
+        if args.traffic == "iperf3":
+            log_line("NOTE: agent backend uses Python socket workers; --traffic iperf3 is ignored")
+
+    ssh_manager = None
+    if args.execution_backend == "ssh":
+        ssh_manager = SSHConnectionManager(
+            username=args.ssh_user,
+            password=args.ssh_password,
+            key_file=args.ssh_key,
+            connect_timeout=args.timeout,
+            max_connections_per_vm=args.ssh_max_connections_per_vm,
+            max_channels_per_connection=args.ssh_max_channels_per_connection,
+            reconnect_attempts=args.ssh_reconnect_attempts,
+            health_check_interval_sec=SSH_HEALTH_CHECK_INTERVAL_SEC,
+        )
+        _SSH_MANAGER = ssh_manager
 
     vm_ips = parse_vm_ips(args.vm_ips, args.ip_file if not args.vm_ips else None)
     sessions = [{"ip": ip, "client": None} for ip in vm_ips]
+    dist_scheduler.register_agents(vm_ips, max_inflight=args.per_vm_concurrency)
     python_bins = {}
     iperf_ok = {}
     skipped_vm_reasons = {}
 
     def close_session(session):
+        """Drop the session handle. Pooled TCP connections stay until close_all."""
         client = session.get("client")
         if client is None:
+            return
+        if client is True or isinstance(client, ManagedSSHHandle):
+            # agent mode uses client=True as a readiness marker
+            session["client"] = None
             return
         try:
             client.close()
@@ -1002,22 +1835,52 @@ def main():
             session["client"] = None
 
     def connect_session(session):
-        """Open SSH for one VM. An authentication failure removes the VM."""
+        """Connect/health-check one VM for the selected execution backend."""
         if session["ip"] in skipped_vm_reasons:
             return
+        if args.execution_backend == "agent":
+            log_line("Checking agent on VM %s" % session["ip"])
+            try:
+                ok = agent_pool.health_check(session["ip"])
+            except Exception as exc:
+                skipped_vm_reasons[session["ip"]] = "agent health failed (%s)" % exc
+                log_line("Skipping VM %s: agent health failed (%s)" % (session["ip"], exc))
+                return
+            if not ok:
+                skipped_vm_reasons[session["ip"]] = "agent unhealthy"
+                log_line("Skipping VM %s: agent unhealthy" % session["ip"])
+                return
+            session["client"] = True  # ready marker (no SSH client)
+            python_bins[session["ip"]] = "agent"
+            iperf_ok[session["ip"]] = False
+            log_line("VM %s agent=ready url=%s" % (
+                session["ip"], agent_pool.base_url_for(session["ip"])))
+            return
+
         log_line("Connecting to VM %s" % session["ip"])
         try:
-            client = connect(session["ip"], args.ssh_user, args.ssh_password, args.ssh_key, args.timeout)
+            client = ssh_manager.get_handle(session["ip"])
+            # Force an authenticated TCP connection up-front (and cache it).
+            ssh_manager.ensure_connected(session["ip"])
         except paramiko.AuthenticationException as exc:
             skipped_vm_reasons[session["ip"]] = f"authentication failed ({exc})"
             log_line("Skipping VM %s: authentication failed (%s)" % (session["ip"], exc))
+            ssh_manager.close_host(session["ip"])
             return
         except (TimeoutError, Exception) as exc:
-            skipped_vm_reasons[session["ip"]] = f"connection failed ({exc})"
-            log_line("Skipping VM %s: connection failed (%s)" % (session["ip"], exc))
+            root = exc
+            while getattr(root, "__cause__", None) is not None:
+                root = root.__cause__
+            if isinstance(root, paramiko.AuthenticationException) or (
+                    "Authentication" in type(root).__name__):
+                skipped_vm_reasons[session["ip"]] = f"authentication failed ({root})"
+                log_line("Skipping VM %s: authentication failed (%s)" % (session["ip"], root))
+            else:
+                skipped_vm_reasons[session["ip"]] = f"connection failed ({exc})"
+                log_line("Skipping VM %s: connection failed (%s)" % (session["ip"], exc))
+            ssh_manager.close_host(session["ip"])
             return
         session["client"] = client
-        CLIENT_LOCKS[client] = threading.Lock()
         try:
             if session["ip"] not in python_bins:
                 python_bin = remote_python(client)
@@ -1036,6 +1899,7 @@ def main():
                 run(client, "pkill -9 -f 'python.*PYTHON_CLIENT' 2>/dev/null || true", timeout=10)
         except Exception:
             close_session(session)
+            ssh_manager.close_host(session["ip"])
             raise
 
     def use_sessions(needed):
@@ -1070,10 +1934,25 @@ def main():
         print("Plan: %s flows, pattern=%s, protocols=%s, dest ports=%s, payload=%s, duration=%ss each" % (
             len(jobs), pattern, ",".join(proto.upper() for proto in protos),
             port_text, size_label, args.duration))
-        print("UDP python sends one datagram every 10ms. TCP python writes until the duration ends. Each write is %s." % (
-            size_label))
+        if args.duration <= 0:
+            print("Duration=0: each flow does one write then closes. Payload=%s." % size_label)
+        else:
+            print("UDP python sends one datagram every 10ms. TCP python writes until the duration ends. Each write is %s." % (
+                size_label))
+
+        # Probe agent health before packing so unavailable VMs are not scheduled.
+        if args.execution_backend == "agent":
+            total, healthy = dist_scheduler.sync_from_agent_pool(
+                agent_pool, [s["ip"] for s in sessions])
+            log_line("Pre-schedule agent availability: %s/%s healthy" % (healthy, total))
+            for ip in list(dist_scheduler._agents.keys()):
+                agent = dist_scheduler._agents[ip]
+                if not agent.available:
+                    skipped_vm_reasons.setdefault(ip, agent.last_error or "agent unhealthy")
+
         waves = []
-        for wave in build_waves(mode, jobs, thread_count):
+        for wave in build_waves(mode, jobs, thread_count,
+                                max_flows_per_vm=args.per_vm_concurrency):
             if len(wave) > thread_count:
                 waves.extend(_chunk(wave, thread_count))
             else:
@@ -1081,6 +1960,35 @@ def main():
         print("Mode=%s parallel=%s thread_count=%s batches=%s" % (
             mode, parallel, thread_count, len(waves)))
         print(PARALLEL_OPTIONS[mode]["detail"])
+        if _LAST_SCHEDULER_METRICS is not None:
+            snap = _LAST_SCHEDULER_METRICS.snapshot()
+            size_hist = {}
+            for size in snap["actual_batch_sizes"]:
+                size_hist[size] = size_hist.get(size, 0) + 1
+            log_line(
+                "Scheduler metrics: requested_batch_size=%s batches=%s "
+                "avg_batch_size=%s min=%s max=%s deferred=%s port_conflict_deferrals=%s "
+                "vm_capacity_deferrals=%s scheduler_sec=%s batch_size_hist=%s" % (
+                    snap["requested_batch_size"],
+                    snap["batch_count"],
+                    snap["avg_batch_size"],
+                    snap["min_batch_size"],
+                    snap["max_batch_size"],
+                    snap["deferred_flows"],
+                    snap["port_conflict_deferrals"],
+                    snap["vm_capacity_deferrals"],
+                    snap["scheduler_execution_sec"],
+                    size_hist,
+                ))
+            # Per-batch unique src/dst counts (compact summary).
+            if snap["unique_sources_per_batch"]:
+                avg_src = sum(snap["unique_sources_per_batch"]) / float(
+                    len(snap["unique_sources_per_batch"]))
+                avg_dst = sum(snap["unique_destinations_per_batch"]) / float(
+                    len(snap["unique_destinations_per_batch"]))
+                log_line(
+                    "Scheduler VM mix: avg_unique_sources=%.2f avg_unique_destinations=%.2f" % (
+                        avg_src, avg_dst))
         
         # Precompute all VMs used across all batches (for keep-alive mode)
         all_used_ips = set()
@@ -1093,13 +2001,88 @@ def main():
             log_line("Will use %s unique VM%s total across all batches - keeping connections alive" % 
                      (len(all_used_ips), "" if len(all_used_ips) == 1 else "s"))
         
-        print("SSH opens only for the VMs in the current batch.")
+        if args.execution_backend == "agent":
+            print("Agent backend: HTTP jobs to guest agents (SSH traffic path disabled).")
+            for ip, reason in list(skipped_vm_reasons.items()):
+                dist_scheduler.set_available(ip, False, error=reason)
+        else:
+            print("SSH opens only for the VMs in the current batch.")
+            for s in sessions:
+                if s["ip"] not in skipped_vm_reasons:
+                    dist_scheduler.set_available(s["ip"], True)
 
-        def run_job(job):
+        def run_job(job, rate_ctrl=None):
             src_item, dst_item, proto, port, sport = job
-            return flow_once(
-                src_item, dst_item, python_bins, iperf_ok, proto, port,
-                args.duration, args.payload_mode, payload_min, payload_max, args.traffic, sport)
+            # Re-check agent health if previously marked unavailable mid-run.
+            if args.execution_backend == "agent":
+                for item in (src_item, dst_item):
+                    if item["ip"] in skipped_vm_reasons:
+                        if rate_ctrl is not None:
+                            rate_ctrl.record_failure()
+                        return {
+                            "src": src_item["ip"], "dst": dst_item["ip"],
+                            "proto": proto.upper(), "tool": "python", "port": port,
+                            "src_port": None, "payload": "", "duration": args.duration,
+                            "client_log": "", "server_log": "", "finished": False,
+                            "error": "vm skipped: %s" % skipped_vm_reasons.get(item["ip"], ""),
+                            "execution_backend": "agent",
+                        }
+                    if agent_pool.is_unavailable(item["ip"]):
+                        if agent_pool.health_check(item["ip"]):
+                            skipped_vm_reasons.pop(item["ip"], None)
+                            dist_scheduler.set_available(item["ip"], True)
+                        else:
+                            skipped_vm_reasons[item["ip"]] = "agent unavailable"
+                            dist_scheduler.set_available(item["ip"], False, "unavailable")
+                            if rate_ctrl is not None:
+                                rate_ctrl.record_backpressure("agent unavailable")
+                                rate_ctrl.record_failure()
+                            return {
+                                "src": src_item["ip"], "dst": dst_item["ip"],
+                                "proto": proto.upper(), "tool": "python", "port": port,
+                                "src_port": None, "payload": "", "duration": args.duration,
+                                "client_log": "", "server_log": "", "finished": False,
+                                "error": "agent unavailable for %s" % item["ip"],
+                                "execution_backend": "agent",
+                            }
+            # Capacity / dest-port lease (narrow) — not a broad VM lock for the whole wave.
+            try:
+                with FlowLease(dist_scheduler, job, timeout_sec=args.scheduler_admit_timeout) as lease:
+                    if rate_ctrl is not None:
+                        rate_ctrl.record_accepted()
+                    result = flow_once(
+                        src_item, dst_item, python_bins, iperf_ok, proto, port,
+                        args.duration, args.payload_mode, payload_min, payload_max,
+                        args.traffic, sport)
+                    # Actual start: agent lifecycle or SSH evidence of traffic start.
+                    life = result.get("lifecycle") or {}
+                    started = bool(life.get("flow_started")) or (
+                        result.get("src_port") is not None) or (
+                        bool(result.get("finished")) and not result.get("error"))
+                    if started:
+                        lease.mark_started()
+                        if rate_ctrl is not None:
+                            rate_ctrl.record_actual_start()
+                    ok = bool(result.get("finished")) and not result.get("error")
+                    lease.mark_finished(ok)
+                    if rate_ctrl is not None:
+                        if ok:
+                            rate_ctrl.record_completion()
+                        else:
+                            rate_ctrl.record_failure()
+                    return result
+            except RuntimeError as exc:
+                if rate_ctrl is not None:
+                    rate_ctrl.record_backpressure(str(exc))
+                    rate_ctrl.record_failure()
+                return {
+                    "src": src_item["ip"], "dst": dst_item["ip"],
+                    "proto": proto.upper(), "tool": "python", "port": port,
+                    "src_port": None, "payload": "", "duration": args.duration,
+                    "client_log": "", "server_log": "", "finished": False,
+                    "error": str(exc),
+                    "execution_backend": args.execution_backend,
+                }
 
         results = []
         batch_total = len(waves)
@@ -1333,13 +2316,15 @@ def main():
 
         def execute_one_shot_mode():
             """
-            One-shot mode: Original sequential batch execution.
-            Processes flows in waves with ThreadPoolExecutor.
+            One-shot mode: wave-oriented execution.
+
+            When --rate > 0, flow starts are paced by FlowStartRateController
+            independently of batch completion (smooth start scheduling).
+            When --rate is 0, preserve legacy per-batch ThreadPool launch.
             """
+            if args.rate > 0:
+                return _execute_rate_controlled()
             results = []
-            started = time.time()
-            _rate_start   = time.time()  # token-bucket epoch
-            _rate_emitted = 0            # flows emitted since epoch
             for batch_index, wave in enumerate(waves, 1):
                 if _TEARDOWN_REQUESTED.is_set():
                     log_line("Stop requested, leaving remaining batches")
@@ -1369,18 +2354,117 @@ def main():
                         for future in as_completed(futures):
                             results.append(future.result())
                 log_line("Batch %s/%s done" % (batch_index, batch_total))
-                # ── Rate limiting (token-bucket) ──────────────────────────
-                if args.rate > 0:
-                    _rate_emitted += len(pending)
-                    expected_elapsed = _rate_emitted / args.rate
-                    actual_elapsed   = time.time() - _rate_start
-                    deficit = expected_elapsed - actual_elapsed
-                    if deficit > 0.01:
-                        log_line("[RATE] %d flows at %.1f/sec target → sleeping %.2fs" % (
-                            _rate_emitted, args.rate, deficit))
-                        time.sleep(deficit)
-                # ─────────────────────────────────────────────────────────
-            
+            return results
+
+        def _execute_rate_controlled():
+            """Pace individual flow starts at --rate; feedback actual starts separately."""
+            rate_ctrl = FlowStartRateController(
+                target_rate=args.rate,
+                burst=args.rate_burst,
+            )
+            log_line(
+                "[RATE] flow-start controller enabled: requested=%.3f/s burst=%s "
+                "global_concurrency=%s per_vm=%s" % (
+                    args.rate,
+                    rate_ctrl.burst,
+                    dist_scheduler.global_concurrency,
+                    args.per_vm_concurrency,
+                ))
+
+            # Flatten waves into a start queue (order preserved); connect VMs lazily.
+            work = []
+            for wave in waves:
+                work.extend(usable_jobs(wave))
+            if not work:
+                return []
+
+            # Pre-connect all VMs used by the job list so start pacing is not
+            # stalled by SSH/agent connect storms mid-rate.
+            use_sessions(sessions_for(work))
+            work = usable_jobs(work)
+            if not work:
+                return []
+
+            slots = max(1, min(thread_count, dist_scheduler.global_concurrency, len(work)))
+            results = []
+            results_lock = threading.Lock()
+            in_flight = set()
+            in_flight_lock = threading.Lock()
+
+            def _on_done(fut):
+                with in_flight_lock:
+                    in_flight.discard(fut)
+                try:
+                    result = fut.result()
+                except Exception as exc:
+                    result = {
+                        "src": "?", "dst": "?", "proto": "?", "tool": "python",
+                        "port": 0, "src_port": None, "payload": "",
+                        "duration": args.duration, "client_log": "", "server_log": "",
+                        "finished": False, "error": str(exc),
+                    }
+                    rate_ctrl.record_failure()
+                with results_lock:
+                    results.append(result)
+
+            all_futures = []
+            with ThreadPoolExecutor(max_workers=slots) as pool:
+                for job in work:
+                    if _TEARDOWN_REQUESTED.is_set():
+                        log_line("[RATE] Stop requested; not scheduling remaining flows")
+                        break
+                    # Bound in-flight to global concurrency (backpressure).
+                    while True:
+                        with in_flight_lock:
+                            inflight_n = len(in_flight)
+                        if inflight_n < slots:
+                            break
+                        if _TEARDOWN_REQUESTED.is_set():
+                            break
+                        rate_ctrl.record_backpressure("global_concurrency")
+                        time.sleep(0.005)
+                    if _TEARDOWN_REQUESTED.is_set():
+                        break
+
+                    # Independent of batch completion: wait for next start token.
+                    if not rate_ctrl.acquire_schedule_slot(timeout_sec=max(
+                            30.0, args.scheduler_admit_timeout)):
+                        rate_ctrl.record_backpressure("schedule_slot_timeout")
+                        log_line("[RATE] schedule slot timeout; deferring remaining flows")
+                        break
+
+                    fut = pool.submit(run_job, job, rate_ctrl)
+                    with in_flight_lock:
+                        in_flight.add(fut)
+                    all_futures.append(fut)
+                    fut.add_done_callback(_on_done)
+
+                for _fut in as_completed(all_futures):
+                    pass
+
+            snap = rate_ctrl.snapshot()
+            bottleneck = rate_ctrl.detect_bottleneck()
+            log_line(
+                "[RATE] requested=%.3f/s scheduled=%.3f/s accepted=%.3f/s "
+                "actual_start=%.3f/s completion=%.3f/s failure=%.3f/s "
+                "counts scheduled=%s accepted=%s starts=%s done=%s fail=%s" % (
+                    snap["requested_flow_start_rate"],
+                    snap["scheduled_flow_start_rate"],
+                    snap["accepted_job_rate"],
+                    snap["actual_confirmed_flow_start_rate"],
+                    snap["completion_rate"],
+                    snap["failure_rate"],
+                    snap["scheduled_count"],
+                    snap["accepted_count"],
+                    snap["actual_start_count"],
+                    snap["completion_count"],
+                    snap["failure_count"],
+                ))
+            log_line("[RATE] bottleneck=%s (%s)" % (
+                bottleneck["bottleneck"], bottleneck["detail"]))
+            # Stash for tests / callers
+            execute_one_shot_mode.last_rate_snapshot = snap
+            execute_one_shot_mode.last_rate_bottleneck = bottleneck
             return results
 
         # ===================================================================
@@ -1413,15 +2497,15 @@ def main():
                     if _TEARDOWN_REQUESTED.is_set():
                         log_line("[RECURRING] Stop signal received during gap, ending")
                         break
-                loop_start = time.time()
-                # Count total flows from waves (each wave contains jobs)
-                total_flows = sum(len(wave) for wave in waves)
-                log_line("[LOOP %d/%d] Starting injection cycle (%d flows)" % (
-                    loop_num, args.loop_count, total_flows))
-                loop_results = execute_one_shot_mode()
-                results.extend(loop_results)
-                log_line("[LOOP %d/%d] Done in %.1fs" % (
-                    loop_num, args.loop_count, time.time() - loop_start))
+                    loop_start = time.time()
+                    # Count total flows from waves (each wave contains jobs)
+                    total_flows = sum(len(wave) for wave in waves)
+                    log_line("[LOOP %d/%d] Starting injection cycle (%d flows)" % (
+                        loop_num, args.loop_count, total_flows))
+                    loop_results = execute_one_shot_mode()
+                    results.extend(loop_results)
+                    log_line("[LOOP %d/%d] Done in %.1fs" % (
+                        loop_num, args.loop_count, time.time() - loop_start))
                 log_line("[RECURRING] All %d loops completed" % args.loop_count)
         
         # ===================================================================
@@ -1438,11 +2522,91 @@ def main():
             for reason, count in reasons_count.items():
                 log_line("  - %s VM%s due to %s" % (count, "" if count == 1 else "s", reason))
         print_summary(results)
+        if ssh_manager is not None:
+            try:
+                snap = ssh_manager.metrics_snapshot()
+                log_line(
+                    "SSH pool metrics: new=%s reused=%s failures=%s reconnects=%s "
+                    "channels=%s avg_channel_open_sec=%s active=%s" % (
+                        snap["new_connections"],
+                        snap["reused_connections"],
+                        snap["connection_failures"],
+                        snap["reconnection_count"],
+                        snap["channel_create_count"],
+                        snap["avg_channel_create_latency_sec"],
+                        snap["active_channels_by_host"],
+                    ))
+            except Exception as exc:
+                log_line("SSH pool metrics unavailable: %s" % exc)
+        if _BACKEND_METRICS is not None:
+            try:
+                if agent_pool is not None:
+                    agent_pool.refresh_availability([s["ip"] for s in sessions])
+                bsnap = _BACKEND_METRICS.snapshot()
+                log_line(
+                    "Backend metrics (%s): submitted=%s accepted=%s flows_started=%s "
+                    "completed=%s failed=%s submit_lat=%.4fs resp_lat=%.4fs "
+                    "start_rate=%.3f/s complete_rate=%.3f/s agents=%s/%s queue_avg=%.2f" % (
+                        bsnap["backend"],
+                        bsnap["jobs_submitted"],
+                        bsnap["jobs_accepted"],
+                        bsnap["flows_started"],
+                        bsnap["flows_completed"],
+                        bsnap["flows_failed"],
+                        bsnap["avg_job_submission_latency_sec"],
+                        bsnap["avg_agent_response_latency_sec"],
+                        bsnap["actual_flow_start_rate_per_sec"],
+                        bsnap["completion_rate_per_sec"],
+                        bsnap["agent_availability"]["healthy"],
+                        bsnap["agent_availability"]["total"],
+                        bsnap["queue_depth"]["avg"],
+                    ))
+            except Exception as exc:
+                log_line("Backend metrics unavailable: %s" % exc)
+        if dist_scheduler is not None:
+            try:
+                dsnap = dist_scheduler.snapshot()
+                log_line(
+                    "Distributed scheduler: scheduled=%s accepted=%s starts=%s "
+                    "completions=%s failures=%s deferred=%s port_deferrals=%s "
+                    "capacity_deferrals=%s unavailable_deferrals=%s "
+                    "queue_peak=%s global_inflight=%s agents=%s/%s" % (
+                        dsnap["jobs_scheduled"],
+                        dsnap["jobs_accepted"],
+                        dsnap["actual_starts"],
+                        dsnap["completions"],
+                        dsnap["failures"],
+                        dsnap["deferred_jobs"],
+                        dsnap["port_conflict_deferrals"],
+                        dsnap["capacity_deferrals"],
+                        dsnap["unavailable_deferrals"],
+                        dsnap["queue_depth"]["peak"],
+                        dsnap["global_inflight"],
+                        dsnap["agents_available"],
+                        dsnap["agents_total"],
+                    ))
+            except Exception as exc:
+                log_line("Distributed scheduler metrics unavailable: %s" % exc)
         failures = [item for item in results if item["error"] or not item["finished"]]
         return 1 if failures else 0
     finally:
         for session in sessions:
             close_session(session)
+        if ssh_manager is not None:
+            try:
+                ssh_manager.close_all()
+            except Exception:
+                pass
+        if agent_pool is not None:
+            try:
+                agent_pool.close_all()
+            except Exception:
+                pass
+        _SSH_MANAGER = None
+        _AGENT_POOL = None
+        _BACKEND_METRICS = None
+        _DIST_SCHEDULER = None
+        _EXECUTION_BACKEND = "ssh"
 
 
 if __name__ == "__main__":

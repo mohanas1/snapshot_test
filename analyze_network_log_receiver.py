@@ -2695,11 +2695,21 @@ def build(receiver_path: Path, processor_path: Path | None,
         start = next(record.get("timestamp") for _, record in records if record.get("timestamp"))
         quiet_seconds = round((parse_ts(first_received) - parse_ts(start)).total_seconds(), 3)
 
+    # Helper to format log path(s) for source section
+    # Handles both single Path and list[Path] arguments
+    def _format_log_paths(log_arg):
+        if log_arg is None:
+            return None
+        if isinstance(log_arg, list):
+            paths = [str(p) for p in log_arg if p and p.exists()]
+            return paths if paths else None  # Return None if list is empty
+        return str(log_arg) if log_arg.exists() else None
+    
     result = {
         "fetch": fetch_meta or {},
         "source": {
             "receiver_log": str(receiver_path),
-            "processor_log": str(processor_path) if processor_path and processor_path.exists() else None,
+            "processor_log": _format_log_paths(data_processor_log) or _format_log_paths(processor_path),
             "json_lines": len(records),
             "plain_lines": [{"line": line_no, "text": text} for line_no, text in plain],
             "levels": dict(levels),
@@ -2905,7 +2915,12 @@ def write_markdown(path: Path, report: dict) -> None:  # noqa: C901
         f"- **JSON lines:** {fmt_num(src['json_lines'])}",
     ]
     if src["processor_log"]:
-        lines.append(f"- **Processor log:** `{src['processor_log']}`")
+        if isinstance(src["processor_log"], list):
+            lines.append(f"- **Processor logs:** {len(src['processor_log'])} file(s)")
+            for plog in src["processor_log"]:
+                lines.append(f"  - `{plog}`")
+        else:
+            lines.append(f"- **Processor log:** `{src['processor_log']}`")
     level_str = "  ".join(f"{k}: {v}" for k, v in src["levels"].items())
     lines += [f"- **Log levels:** {level_str}", ""]
 

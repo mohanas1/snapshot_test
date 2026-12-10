@@ -1164,7 +1164,7 @@ def main():
   parser = argparse.ArgumentParser(
     description="Fetch VM IPs from Prism and inject conntrack flows"
   )
-  parser.add_argument("--pc_ip", default="10.122.44.216", help="Prism Element IP")
+  parser.add_argument("--pc_ip", default="10.122.45.28", help="Prism Element IP")
   parser.add_argument("--username", default="admin", help="Prism username")
   parser.add_argument("--password", default="Nutanix.123", help="Prism password")
   parser.add_argument("--page_size", type=int, default=PAGE_SIZE, help="vms API page size")
