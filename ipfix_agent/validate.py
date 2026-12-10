@@ -114,8 +114,8 @@ def validate_job_payload(data: Any, default_timeout_sec: float = 120.0) -> JobSp
     if payload_mode not in ("fixed", "random"):
         raise ValidationError("payload_mode must be fixed or random")
 
-    payload_min = _int_field(data, "payload_min", default=64, lo=1, hi=60000)
-    payload_max = _int_field(data, "payload_max", default=payload_min, lo=1, hi=60000)
+    payload_min = _int_field(data, "payload_min", default=64, lo=1, hi=1048576)
+    payload_max = _int_field(data, "payload_max", default=payload_min, lo=1, hi=1048576)
     if payload_min > payload_max:
         raise ValidationError("payload_min must be <= payload_max")
 

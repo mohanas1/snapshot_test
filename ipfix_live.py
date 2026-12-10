@@ -11,6 +11,7 @@ Example:
 """
 
 import argparse
+import base64
 import ipaddress
 import json
 import os
@@ -178,10 +179,27 @@ PARALLEL_OPTIONS = {
 }
 PRINT_LOCK = threading.Lock()
 
-# Listener readiness / wait_pid tuning (not CLI — keep CLI unchanged)
-LISTENER_READY_TIMEOUT_SEC = 5.0
-LISTENER_READY_POLL_SEC = 0.05
+# Listener readiness / wait_pid tuning (not CLI — keep CLI unchanged).
+# Under rate-controlled SSH storms, a short ready window plus per-poll SSH
+# execs exhausts MaxSessions and yields empty "failed to start background"
+# / "alive but not bound" failures. Prefer one guest-side wait and a longer
+# ready budget so small VMs can finish bind under load.
+LISTENER_READY_TIMEOUT_SEC = 15.0
+LISTENER_READY_POLL_SEC = 0.1
 WAIT_PID_POLL_SEC = 0.05
+START_BACKGROUND_ATTEMPTS = 3
+
+# Guest-side worker scripts (deployed once per VM instead of huge python -c).
+REMOTE_WORKER_DIR = "/tmp/ipfix_live_workers"
+REMOTE_SERVER_SCRIPT = "%s/server.py" % REMOTE_WORKER_DIR
+REMOTE_CLIENT_SCRIPT = "%s/client.py" % REMOTE_WORKER_DIR
+_DEPLOYED_WORKER_HOSTS = set()
+_DEPLOYED_WORKER_GUARD = threading.Lock()
+
+# Never use these as SSH-backed traffic listen ports: start_server runs
+# `fuser -k <port>/tcp` which would kill sshd when port=22 and brick the
+# control plane mid-run.
+SSH_CONTROL_PLANE_PORTS = frozenset({22})
 
 # SSH connection pool defaults (overridable via CLI)
 SSH_MAX_CONNECTIONS_PER_VM = 1
@@ -296,17 +314,68 @@ def dest_port_lock(ip, proto, port):
 
 
 def remote_python(client):
-    """Pick a Python binary on the VM."""
-    for binary in ("python3", "python"):
-        code, out, _ = run(client, "command -v %s" % binary, timeout=15)
-        if code == 0 and out.strip():
-            return binary
+    """
+    Pick a usable Python binary on the VM.
+
+    Prefer python3, but accept python (including 2.7). Probe PATH names and
+    common absolute paths so non-interactive SSH (minimal PATH) still works.
+    """
+    candidates = (
+        "python3",
+        "python",
+        "/usr/bin/python3",
+        "/usr/bin/python",
+        "/bin/python3",
+        "/bin/python",
+        "/usr/local/bin/python3",
+        "/usr/local/bin/python",
+    )
+    seen = set()
+    for binary in candidates:
+        try:
+            if binary.startswith("/"):
+                code, out, _ = run(
+                    client, "test -x %s && printf '%%s' %s" % (shlex.quote(binary), shlex.quote(binary)),
+                    timeout=15)
+            else:
+                code, out, _ = run(client, "command -v %s" % shlex.quote(binary), timeout=15)
+        except Exception:
+            continue
+        if code != 0 or not (out or "").strip():
+            continue
+        resolved = out.strip().splitlines()[-1].strip()
+        if not resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        # Confirm the binary actually runs (broken symlink / wrong interpreter).
+        try:
+            vcode, vout, _ = run(
+                client,
+                "%s -c %s" % (
+                    shlex.quote(resolved),
+                    shlex.quote("import sys; sys.stdout.write(str(sys.version_info[0]))")),
+                timeout=15)
+        except Exception:
+            continue
+        if vcode == 0 and (vout or "").strip() in ("2", "3"):
+            return resolved
     return None
 
 
 def has_iperf3(client):
-    code, out, _ = run(client, "command -v iperf3", timeout=15)
-    return code == 0 and bool(out.strip())
+    for binary in ("iperf3", "/usr/bin/iperf3", "/usr/local/bin/iperf3"):
+        try:
+            if binary.startswith("/"):
+                code, out, _ = run(
+                    client, "test -x %s && printf '%%s' %s" % (shlex.quote(binary), shlex.quote(binary)),
+                    timeout=15)
+            else:
+                code, out, _ = run(client, "command -v %s" % shlex.quote(binary), timeout=15)
+        except Exception:
+            continue
+        if code == 0 and (out or "").strip():
+            return True
+    return False
 
 
 PYTHON_SERVER = r"""
@@ -450,62 +519,200 @@ else:
 """
 
 
-def start_background(client, command, log_path):
+def _client_host_key(client):
+    """Stable key for per-VM caches (deploy markers, etc.)."""
+    host = getattr(client, "host", None)
+    if host:
+        return str(host)
+    return "id:%s" % id(client)
+
+
+def ensure_remote_workers(client):
+    """
+    Deploy PYTHON_SERVER / PYTHON_CLIENT to guest files once per VM.
+
+    Avoids multi-KB `python -c` on every flow start (fragile under SSH storms
+    and slower to compile on small VMs).
+    """
+    key = _client_host_key(client)
+    with _DEPLOYED_WORKER_GUARD:
+        if key in _DEPLOYED_WORKER_HOSTS:
+            return
+    # Encode without newlines so a single remote shell line stays intact.
+    server_b64 = base64.b64encode(PYTHON_SERVER.encode("utf-8")).decode("ascii")
+    client_b64 = base64.b64encode(PYTHON_CLIENT.encode("utf-8")).decode("ascii")
+    deploy_cmd = (
+        "mkdir -p %(dir)s && "
+        "printf '%%s' %(server_b64)s | base64 -d > %(server)s && "
+        "printf '%%s' %(client_b64)s | base64 -d > %(client)s && "
+        "chmod 755 %(server)s %(client)s && "
+        "test -s %(server)s && test -s %(client)s"
+    ) % {
+        "dir": shlex.quote(REMOTE_WORKER_DIR),
+        "server_b64": shlex.quote(server_b64),
+        "client_b64": shlex.quote(client_b64),
+        "server": shlex.quote(REMOTE_SERVER_SCRIPT),
+        "client": shlex.quote(REMOTE_CLIENT_SCRIPT),
+    }
+    code, out, err = run(client, deploy_cmd, timeout=60)
+    if code != 0:
+        raise RuntimeError(
+            "failed to deploy guest worker scripts: code=%s err=%s out=%s" % (
+                code, (err or "").strip()[:300], (out or "").strip()[:200]))
+    with _DEPLOYED_WORKER_GUARD:
+        _DEPLOYED_WORKER_HOSTS.add(key)
+
+
+def clear_remote_worker_deploy_cache(host=None):
+    """Test helper: forget deploy markers (all hosts, or one)."""
+    with _DEPLOYED_WORKER_GUARD:
+        if host is None:
+            _DEPLOYED_WORKER_HOSTS.clear()
+        else:
+            _DEPLOYED_WORKER_HOSTS.discard(str(host))
+
+
+def start_background(client, command, log_path, attempts=None):
     """Start a remote process that survives the SSH channel. Return its pid."""
-    wrapped = "nohup %s > %s 2>&1 & echo $!" % (command, shlex.quote(log_path))
-    code, out, err = run(client, wrapped, timeout=20)
-    if code != 0 or not out.strip().split():
-        raise RuntimeError("failed to start background command: %s" % (err or out))
-    return int(out.strip().split()[-1])
+    attempts = START_BACKGROUND_ATTEMPTS if attempts is None else max(1, int(attempts))
+    log_q = shlex.quote(log_path)
+    pid_path = "%s.pid" % log_path
+    pid_q = shlex.quote(pid_path)
+    # Write pid to a file first so empty SSH stdout under load is recoverable.
+    wrapped = (
+        "rm -f %(pid)s; "
+        "nohup %(cmd)s > %(log)s 2>&1 & echo $! > %(pid)s; "
+        "pid=$(cat %(pid)s 2>/dev/null || true); "
+        "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
+        "  printf '%%s\\n' \"$pid\"; exit 0; "
+        "fi; "
+        "printf 'start_failed pid=%%s\\n' \"$pid\"; "
+        "tail -n 40 %(log)s 2>/dev/null || true; "
+        "exit 1"
+    ) % {"cmd": command, "log": log_q, "pid": pid_q}
+
+    last_detail = ""
+    for attempt in range(attempts):
+        try:
+            code, out, err = run(client, wrapped, timeout=30)
+        except Exception as exc:
+            last_detail = "ssh_error=%s" % exc
+            time.sleep(0.15 * (attempt + 1))
+            continue
+        text = ((out or "") + "\n" + (err or "")).strip()
+        pid = None
+        for token in (out or "").strip().split():
+            if token.isdigit():
+                pid = int(token)
+        if pid is None:
+            # Recover from pidfile if stdout was truncated/empty.
+            try:
+                pcode, pout, _ = run(
+                    client, "cat %s 2>/dev/null" % pid_q, timeout=10)
+                if pcode == 0 and (pout or "").strip().split():
+                    cand = (pout or "").strip().split()[-1]
+                    if cand.isdigit():
+                        alive, _, _ = run(
+                            client, "kill -0 %s 2>/dev/null" % cand, timeout=10)
+                        if alive == 0:
+                            pid = int(cand)
+            except Exception:
+                pass
+        if code == 0 and pid is not None:
+            return pid
+        last_detail = "code=%s attempt=%s/%s detail=%s" % (
+            code, attempt + 1, attempts, (text or "empty")[:400])
+        time.sleep(0.15 * (attempt + 1))
+    raise RuntimeError("failed to start background command: %s" % last_detail)
 
 
 def _port_bound_check_command(proto, port):
-    """Shell snippet that exits 0 only if proto/port is bound on the guest."""
+    """Shell snippet that exits 0 only if proto/port is bound on the guest.
+
+    Do not use `ss -H`: older iproute (CentOS/RHEL 7 guests) reject -H as
+    invalid, which made every readiness check fail with "alive but not bound"
+    even while the listener was LISTENing.
+    """
     port = int(port)
     if proto == "tcp":
-        # Require LISTEN — avoid matching unrelated established sockets.
+        # Prefer LISTEN lines; fall back to :port match / netstat.
         return (
-            "(ss -H -ltn 'sport = :%(port)d' 2>/dev/null | grep -q .) || "
-            "(ss -H -ltn 2>/dev/null | grep -E -q ':%(port)d\\s') || "
-            "(netstat -ltn 2>/dev/null | grep -E -q ':%(port)d\\s+.*LISTEN')"
+            "(ss -ltn 'sport = :%(port)d' 2>/dev/null | grep -E -q 'LISTEN') || "
+            "(ss -ltn 2>/dev/null | grep -E -q 'LISTEN[^[:space:]]*[[:space:]].*:%(port)d[[:space:]]') || "
+            "(ss -ltn 2>/dev/null | grep -E -q ':%(port)d[[:space:]]') || "
+            "(netstat -ltn 2>/dev/null | grep -E -q ':%(port)d[[:space:]].*LISTEN')"
         ) % {"port": port}
     # UDP has no LISTEN state; require a UDP socket on the port.
     return (
-        "(ss -H -uln 'sport = :%(port)d' 2>/dev/null | grep -q .) || "
-        "(ss -H -uln 2>/dev/null | grep -E -q ':%(port)d\\s') || "
-        "(netstat -uln 2>/dev/null | grep -E -q ':%(port)d\\s')"
+        "(ss -uln 'sport = :%(port)d' 2>/dev/null | grep -E -q 'UNCONN|UDP|:%(port)d') || "
+        "(ss -uln 2>/dev/null | grep -E -q ':%(port)d[[:space:]]') || "
+        "(netstat -uln 2>/dev/null | grep -E -q ':%(port)d[[:space:]]')"
     ) % {"port": port}
 
 
 def wait_listener_ready(client, proto, port, pid, log_path, timeout=None, poll_interval=None):
     """
     Block until the remote listener process is alive AND the port is bound.
-    Returns seconds waited. Raises RuntimeError on process death or timeout.
+
+    Uses one guest-side wait loop (single SSH exec) so readiness does not open
+    a new channel every poll under high concurrency. Returns seconds waited.
     """
     timeout = LISTENER_READY_TIMEOUT_SEC if timeout is None else float(timeout)
     poll_interval = LISTENER_READY_POLL_SEC if poll_interval is None else float(poll_interval)
     timeout = max(0.05, timeout)
     poll_interval = max(0.01, poll_interval)
     port_check = _port_bound_check_command(proto, port)
-    # Process alive AND port bound (avoids false readiness from pid-only checks).
+    max_iters = max(1, int(timeout / poll_interval) + 1)
+    # Exit 0 = bound, 1 = timeout still alive, 2 = process died.
     ready_cmd = (
-        "if ! kill -0 %(pid)d 2>/dev/null; then exit 2; fi; "
-        "if %(port_check)s; then exit 0; else exit 1; fi"
-    ) % {"pid": int(pid), "port_check": port_check}
+        "pid=%(pid)d; n=0; max=%(max)d; "
+        "while kill -0 \"$pid\" 2>/dev/null; do "
+        "if %(port_check)s; then exit 0; fi; "
+        "n=$((n+1)); [ \"$n\" -ge \"$max\" ] && exit 1; "
+        "sleep %(poll).2f; "
+        "done; exit 2"
+    ) % {
+        "pid": int(pid),
+        "max": max_iters,
+        "port_check": port_check,
+        "poll": poll_interval,
+    }
 
     started = time.time()
-    deadline = started + timeout
-    while time.time() < deadline:
-        code, _, _ = run(client, ready_cmd, timeout=15)
-        if code == 0:
-            return time.time() - started
-        if code == 2:
-            detail = read_remote_file(client, log_path).strip()
+    try:
+        code, _, _ = run(client, ready_cmd, timeout=timeout + 30)
+    except Exception as exc:
+        # Fall back to short poll loop if the long wait exec fails to open.
+        code = None
+        deadline = started + timeout
+        while time.time() < deadline:
+            poll_cmd = (
+                "if ! kill -0 %(pid)d 2>/dev/null; then exit 2; fi; "
+                "if %(port_check)s; then exit 0; else exit 1; fi"
+            ) % {"pid": int(pid), "port_check": port_check}
+            try:
+                code, _, _ = run(client, poll_cmd, timeout=15)
+            except Exception:
+                time.sleep(poll_interval)
+                continue
+            if code == 0:
+                return time.time() - started
+            if code == 2:
+                break
+            time.sleep(poll_interval)
+        if code is None:
             raise RuntimeError(
-                "listener exited before port was ready: %s" % (detail or "no log"))
-        time.sleep(poll_interval)
+                "listener ready wait failed (ssh): %s" % exc) from exc
+
+    elapsed = time.time() - started
+    if code == 0:
+        return elapsed
 
     detail = read_remote_file(client, log_path).strip()
+    if code == 2:
+        raise RuntimeError(
+            "listener exited before port was ready: %s" % (detail or "no log"))
+
     alive_code, _, _ = run(client, "kill -0 %d 2>/dev/null" % int(pid), timeout=15)
     if alive_code != 0:
         raise RuntimeError(
@@ -602,10 +809,16 @@ def start_server(client, python_bin, use_iperf, proto, port, ready_timeout,
     Returns (pid, log_path, listener_ready_sec) where listener_ready_sec is the
     time from process start until the port was observed bound.
     """
-    log_path = "/tmp/vm_flow_srv_%s_%s.log" % (proto, port)
-    run(client, "rm -f %s" % shlex.quote(log_path), timeout=15)
+    # Never displace sshd / control-plane listeners (check before any SSH exec).
+    if int(port) in SSH_CONTROL_PLANE_PORTS:
+        raise RuntimeError(
+            "refusing traffic listener on port %s (SSH control plane); "
+            "remove it from --ports / --tcp-ports" % port)
 
-    # Kill any existing process on this port to prevent "Address already in use"
+    log_path = "/tmp/vm_flow_srv_%s_%s.log" % (proto, port)
+    run(client, "rm -f %s %s" % (shlex.quote(log_path), shlex.quote(log_path + ".pid")), timeout=15)
+
+    # Kill any existing process on this port to prevent "Address already in use".
     proto_flag = "tcp" if proto == "tcp" else "udp"
     run(client, "fuser -k %s/%s 2>/dev/null || true" % (port, proto_flag), timeout=10)
     time.sleep(0.3)  # Give kernel time to release the port
@@ -613,8 +826,10 @@ def start_server(client, python_bin, use_iperf, proto, port, ready_timeout,
     if use_iperf:
         command = "iperf3 -s -1 -p %s" % port
     else:
-        command = "%s -c %s %s %s %s" % (
-            python_bin, shlex.quote(PYTHON_SERVER), proto, port, ready_timeout)
+        ensure_remote_workers(client)
+        command = "%s %s %s %s %s" % (
+            shlex.quote(python_bin), shlex.quote(REMOTE_SERVER_SCRIPT),
+            proto, port, ready_timeout)
     pid = start_background(client, command, log_path)
     ready_sec = wait_listener_ready(
         client, proto, port, pid, log_path,
@@ -625,7 +840,7 @@ def start_server(client, python_bin, use_iperf, proto, port, ready_timeout,
 def start_client(client, python_bin, use_iperf, proto, dest_ip, port, duration, payload_mode, payload_min, payload_max, sport=0):
     """Send traffic from the source VM. Return pid and log path."""
     log_path = "/tmp/vm_flow_cli_%s_%s_%s_%s.log" % (proto, dest_ip.replace(".", "_"), port, sport or 0)
-    run(client, "rm -f %s" % shlex.quote(log_path), timeout=15)
+    run(client, "rm -f %s %s" % (shlex.quote(log_path), shlex.quote(log_path + ".pid")), timeout=15)
     if use_iperf:
         command = "iperf3 -c %s -t %s -p %s" % (dest_ip, duration, port)
         if sport:
@@ -633,8 +848,10 @@ def start_client(client, python_bin, use_iperf, proto, dest_ip, port, duration, 
         if proto == "udp":
             command += " -u -b 1M"
     else:
-        command = "%s -u -c %s %s %s %s %s %s %s %s %s" % (
-            python_bin, shlex.quote(PYTHON_CLIENT), proto, dest_ip, port, duration,
+        ensure_remote_workers(client)
+        command = "%s %s %s %s %s %s %s %s %s %s" % (
+            shlex.quote(python_bin), shlex.quote(REMOTE_CLIENT_SCRIPT),
+            proto, dest_ip, port, duration,
             payload_mode, payload_min, payload_max, sport or 0)
     pid = start_background(client, command, log_path)
     return pid, log_path
@@ -1566,6 +1783,20 @@ def ports_for_proto(proto, shared_ports, tcp_ports, udp_ports):
     return list(shared_ports)
 
 
+def ssh_unsafe_traffic_ports(ports_by_proto):
+    """
+    Return sorted control-plane ports present in the traffic port plan.
+
+    SSH backend must not listen/fuser-kill these (especially TCP/22).
+    """
+    bad = set()
+    for _proto, ports in (ports_by_proto or {}).items():
+        for port in ports or []:
+            if int(port) in SSH_CONTROL_PLANE_PORTS:
+                bad.add(int(port))
+    return sorted(bad)
+
+
 def build_directions(sessions, pattern, n):
     """VM pairs for one pass. mesh is every unique pair in both directions."""
     if len(sessions) < 2:
@@ -1617,8 +1848,11 @@ def main():
                              "1:all and all:1 use the first IP as the hub.")
     parser.add_argument("--n", type=int, default=10, help="How many peers for 1:n and n:1. Default: 10")
     parser.add_argument("--ports", default="80,443,53,123,5201",
-                        help="Destination ports as commas or a start-end range. Default: 80,443,53,123,5201")
-    parser.add_argument("--tcp-ports", default="", help="TCP destination ports. Overrides --ports for TCP.")
+                        help="Destination ports as commas or a start-end range. Default: 80,443,53,123,5201. "
+                             "Do not use 22 with --execution-backend ssh (kills sshd via fuser).")
+    parser.add_argument("--tcp-ports", default="",
+                        help="TCP destination ports. Overrides --ports for TCP. "
+                             "Port 22 is refused for SSH backend.")
     parser.add_argument("--udp-ports", default="", help="UDP destination ports. Overrides --ports for UDP.")
     parser.add_argument("--sports", default="",
                         help="Source ports as commas or a start-end range. Empty lets the VM pick a port.")
@@ -1628,11 +1862,12 @@ def main():
                         help="random picks a new size on every write. fixed repeats --payload. "
                              "Default: %s" % PAYLOAD_MODE)
     parser.add_argument("--payload", type=int, default=PAYLOAD_FIXED,
-                        help="Bytes per write when --payload-mode is fixed. Default: %s" % PAYLOAD_FIXED)
+                        help="Bytes per socket write when --payload-mode is fixed "
+                             "(on-wire between VMs, not guest disk). Max 1048576. Default: %s" % PAYLOAD_FIXED)
     parser.add_argument("--payload-min", type=int, default=PAYLOAD_RANDOM_MIN,
-                        help="Smallest random write. Default: %s" % PAYLOAD_RANDOM_MIN)
+                        help="Smallest random socket write in bytes. Max 1048576. Default: %s" % PAYLOAD_RANDOM_MIN)
     parser.add_argument("--payload-max", type=int, default=PAYLOAD_RANDOM_MAX,
-                        help="Largest random write. Default: %s" % PAYLOAD_RANDOM_MAX)
+                        help="Largest random socket write in bytes. Max 1048576. Default: %s" % PAYLOAD_RANDOM_MAX)
     parser.add_argument("--duration", type=int, default=1,
                         help="Seconds of traffic per flow (0 = one write then close)")
     parser.add_argument("--timeout", type=int, default=20, help="SSH connection timeout in seconds")
@@ -1706,13 +1941,14 @@ def main():
 
     if args.duration < 0 or args.duration > 600:
         sys.exit("--duration must be between 0 and 600 (0 = one write then close)")
+    _PAYLOAD_MAX = 1048576  # 1 MiB per write (on-wire between VMs; not guest disk)
     if args.payload_mode == "fixed":
-        if not 1 <= args.payload <= 60000:
-            sys.exit("--payload must be between 1 and 60000")
+        if not 1 <= args.payload <= _PAYLOAD_MAX:
+            sys.exit("--payload must be between 1 and %s" % _PAYLOAD_MAX)
         payload_min = payload_max = args.payload
     else:
-        if not 1 <= args.payload_min <= args.payload_max <= 60000:
-            sys.exit("--payload-min and --payload-max must satisfy 1 <= min <= max <= 60000")
+        if not 1 <= args.payload_min <= args.payload_max <= _PAYLOAD_MAX:
+            sys.exit("--payload-min and --payload-max must satisfy 1 <= min <= max <= %s" % _PAYLOAD_MAX)
         payload_min = args.payload_min
         payload_max = args.payload_max
     size_label = payload_label(args.payload_mode, payload_min, payload_max)
@@ -1735,6 +1971,17 @@ def main():
         if not chosen:
             sys.exit("No destination ports for %s. Set --ports or --%s-ports." % (proto, proto))
         ports_by_proto[proto] = chosen
+    # SSH control plane uses TCP/22; traffic listeners call fuser -k on the
+    # dest port and would kill sshd if 22 is included.
+    if args.execution_backend == "ssh":
+        unsafe = ssh_unsafe_traffic_ports(ports_by_proto)
+        if unsafe:
+            sys.exit(
+                "Refusing SSH-backend traffic on control-plane port(s) %s. "
+                "Those ports are used for Paramiko SSH; listening/fuser-kill "
+                "there bricks guest management mid-run. "
+                "Remove them from --ports/--tcp-ports (use e.g. 80,443,5201)."
+                % (",".join(str(p) for p in unsafe)))
     if args.keep_alive and args.keepalive_interval < 0:
         sys.exit("--keepalive-interval must be 0 or greater")
     if args.duration_limit is not None and args.duration_limit < 1:
@@ -1886,21 +2133,36 @@ def main():
                 python_bin = remote_python(client)
                 iperf = has_iperf3(client)
                 if python_bin is None and not iperf:
-                    raise RuntimeError("VM %s has neither python nor iperf3" % session["ip"])
+                    # Skip — do not abort the whole rate-controlled run.
+                    skipped_vm_reasons[session["ip"]] = "neither python nor iperf3"
+                    log_line("Skipping VM %s: neither python nor iperf3" % session["ip"])
+                    close_session(session)
+                    ssh_manager.close_host(session["ip"])
+                    return
                 python_bins[session["ip"]] = python_bin
                 iperf_ok[session["ip"]] = iperf
                 log_line("VM %s python=%s iperf3=%s" % (session["ip"], python_bin, iperf))
-                
+
                 # Clean up any orphaned server processes from previous aborted runs
                 log_line("Cleaning up orphaned processes on VM %s" % session["ip"])
+                run(client, "pkill -9 -f 'ipfix_live_workers/server.py' 2>/dev/null || true", timeout=10)
+                run(client, "pkill -9 -f 'ipfix_live_workers/client.py' 2>/dev/null || true", timeout=10)
                 run(client, "pkill -9 -f 'python.*PYTHON_SERVER' 2>/dev/null || true", timeout=10)
                 run(client, "pkill -9 -f 'iperf3 -s' 2>/dev/null || true", timeout=10)
-                # Also clean up test client processes that might be stuck
                 run(client, "pkill -9 -f 'python.*PYTHON_CLIENT' 2>/dev/null || true", timeout=10)
-        except Exception:
+                # Deploy worker scripts once while the VM is quiet (before rate storm).
+                if python_bin:
+                    try:
+                        ensure_remote_workers(client)
+                    except Exception as deploy_exc:
+                        log_line("WARN VM %s worker deploy deferred: %s" % (
+                            session["ip"], deploy_exc))
+        except Exception as exc:
             close_session(session)
             ssh_manager.close_host(session["ip"])
-            raise
+            skipped_vm_reasons[session["ip"]] = "tool probe failed (%s)" % exc
+            log_line("Skipping VM %s: tool probe failed (%s)" % (session["ip"], exc))
+            return
 
     def use_sessions(needed):
         """Keep SSH open for all VMs used in the entire job."""
@@ -1910,10 +2172,15 @@ def main():
         if not missing:
             return
         log_line("Connecting to %s VM%s in this batch" % (len(missing), "" if len(missing) == 1 else "s"))
-        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+        # Cap connect fan-out so tool probes are less likely to time out under load.
+        workers = min(64, max(1, len(missing)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(connect_session, item) for item in missing]
             for future in as_completed(futures):
-                future.result()
+                try:
+                    future.result()
+                except Exception as exc:
+                    log_line("VM connect worker failed (continuing): %s" % exc)
 
     try:
         directions = build_directions(sessions, pattern, args.n)
@@ -2444,6 +2711,9 @@ def main():
 
             snap = rate_ctrl.snapshot()
             bottleneck = rate_ctrl.detect_bottleneck()
+            # Rate-paced runs skip per-batch barriers; emit one synthetic "done"
+            # so the UI batch counter can advance for this injection cycle.
+            log_line("Batch 1/1 done (rate-paced, %s flows)" % len(results))
             log_line(
                 "[RATE] requested=%.3f/s scheduled=%.3f/s accepted=%.3f/s "
                 "actual_start=%.3f/s completion=%.3f/s failure=%.3f/s "
@@ -2588,7 +2858,14 @@ def main():
             except Exception as exc:
                 log_line("Distributed scheduler metrics unavailable: %s" % exc)
         failures = [item for item in results if item["error"] or not item["finished"]]
-        return 1 if failures else 0
+        # Per-flow / per-VM failures are reported in metrics and the log, but do
+        # not fail the whole job — the UI treats exit 0 as "run finished".
+        if failures:
+            log_line(
+                "Completed with %s/%s flow failure(s); exiting 0 (partial success)."
+                % (len(failures), len(results))
+            )
+        return 0
     finally:
         for session in sessions:
             close_session(session)

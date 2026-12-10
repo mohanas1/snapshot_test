@@ -343,20 +343,23 @@ def _prune_replica_files_outside_window(
     until: "datetime | None",
     chunk_size: int = 8192,
 ) -> tuple[list[Path], list[Path]]:
-    """Delete replica log files that contain no data within [since, until].
+    """Exclude replica log files that contain no data within [since, until].
 
     Strategy (logs are written chronologically):
-    - If the last timestamp in the file < since  → whole file predates window → delete.
-    - If the first timestamp in the file > until → whole file postdates window → delete.
+    - If the last timestamp in the file < since  → whole file predates window.
+    - If the first timestamp in the file > until → whole file postdates window.
     - Files with no parseable timestamp are kept (safe default).
 
-    Returns (kept_paths, deleted_paths).
+    Out-of-window files are **left on disk** (so a wider re-analysis can reuse
+    them) but omitted from the returned keep list. Empty files are still removed.
+
+    Returns (kept_paths, excluded_paths).
     """
     if not since and not until:
         return paths, []
 
     kept: list[Path] = []
-    deleted: list[Path] = []
+    excluded: list[Path] = []
 
     for p in paths:
         if not p.is_file():
@@ -368,7 +371,7 @@ def _prune_replica_files_outside_window(
                 p.unlink()
             except OSError:
                 pass
-            deleted.append(p)
+            excluded.append(p)
             continue
 
         with p.open("rb") as fh:
@@ -397,22 +400,17 @@ def _prune_replica_files_outside_window(
             out_of_range = True   # entire file is after the window
 
         if out_of_range:
-            try:
-                p.unlink()
-                deleted.append(p)
-                log.info(
-                    "Pruned out-of-window replica: %s  (last=%s, since=%s)",
-                    p.name,
-                    last_ts.isoformat() if last_ts else "?",
-                    since.isoformat() if since else "—",
-                )
-            except OSError as exc:
-                log.warning("Could not delete %s: %s", p.name, exc)
-                kept.append(p)
+            excluded.append(p)
+            log.info(
+                "Excluding out-of-window replica from merge: %s  (last=%s, since=%s)",
+                p.name,
+                last_ts.isoformat() if last_ts else "?",
+                since.isoformat() if since else "—",
+            )
         else:
             kept.append(p)
 
-    return kept, deleted
+    return kept, excluded
 
 
 def fetch_and_merge_logs(
@@ -1170,10 +1168,9 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
             return False
         return True
 
-    errors: list[str] = []
-    warnings: list[str] = []
-    errors_in_window = 0
-    warnings_in_window = 0
+    # (ts, msg) pairs — keep full history; health/UI use in-window only.
+    error_events: list[tuple[str, str]] = []
+    warning_events: list[tuple[str, str]] = []
     streams: dict[str, dict] = {}          # stream_name → latest state
     consumer_leaders: list[str] = []
     cluster_started = False
@@ -1197,15 +1194,10 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
             last_ts = ts
             line_counts[lvl] = line_counts.get(lvl, 0) + 1
 
-            # Collect ALL errors/warnings for full history, but track which are in window
             if lvl == "ERR":
-                errors.append(msg[:120])
-                if _in_window(ts):
-                    errors_in_window += 1
+                error_events.append((ts, msg[:200]))
             elif lvl == "WRN":
-                warnings.append(msg[:120])
-                if _in_window(ts):
-                    warnings_in_window += 1
+                warning_events.append((ts, msg[:200]))
 
             if "JetStream cluster bootstrapping" in msg:
                 cluster_started = True
@@ -1222,32 +1214,44 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
                     streams[name] = {"name": name, "msgs": msgs, "bytes": byt, "ts": ts}
 
     ipfix_stream = streams.get("IPFIX-COLLECTOR-1") or streams.get("IPFIX-COLLECTOR") or {}
-    # Build a summary table of all non-_meta_ streams sorted by msg count descending
     active_streams = sorted(
         [v for k, v in streams.items() if not k.startswith("_meta_") and v.get("msgs", 0) > 0],
         key=lambda x: x.get("msgs", 0), reverse=True,
     )
 
-    # Compute new NATS health fields (using ALL errors for historical context)
-    route_errors = sum(1 for e in errors if "route" in e.lower())
-    dns_failures = sum(1 for e in errors if "no such host" in e.lower() or "lookup" in e.lower())
-    i_o_timeout_errors = sum(1 for e in errors if "i/o timeout" in e.lower())
+    in_window_errors = [(ts, m) for ts, m in error_events if _in_window(ts)]
+    in_window_warnings = [(ts, m) for ts, m in warning_events if _in_window(ts)]
+    errors_in_window = len(in_window_errors)
+    warnings_in_window = len(in_window_warnings)
+
+    # Active health uses in-window only; totals retained for historical accordion.
+    active_err_msgs = [m for _, m in in_window_errors]
+    all_err_msgs = [m for _, m in error_events]
+    all_warn_msgs = [m for _, m in warning_events]
+
+    route_errors = sum(1 for e in active_err_msgs if "route" in e.lower())
+    dns_failures = sum(1 for e in active_err_msgs if "no such host" in e.lower() or "lookup" in e.lower())
+    i_o_timeout_errors = sum(1 for e in active_err_msgs if "i/o timeout" in e.lower())
+    route_errors_all = sum(1 for e in all_err_msgs if "route" in e.lower())
+    dns_failures_all = sum(1 for e in all_err_msgs if "no such host" in e.lower() or "lookup" in e.lower())
+
     consumer_offline = (
-        any("consumer is offline" in e.lower() for e in errors + warnings) or
-        any("consumer" in e.lower() for e in errors)
+        any("consumer is offline" in e.lower() for e in active_err_msgs + [m for _, m in in_window_warnings])
     )
     ipfix_consumer_leader_changes = sum(1 for cl in consumer_leaders if "IPFIX-COLLECTOR-1" in cl)
-    
-    # Filter errors/warnings for display (only show those in window if window is specified)
+
+    # Strict in-window display when a window is set — never dump historical on empty window.
     if run_window:
-        # For display, only show recent errors (but keep counts from all time)
-        display_errors = errors[-50:] if errors_in_window == 0 else errors[-min(errors_in_window, 50):]
-        display_warnings = warnings[-50:] if warnings_in_window == 0 else warnings[-min(warnings_in_window, 50):]
+        display_error_events = in_window_errors[-50:]
+        display_warning_events = [
+            (ts, m) for ts, m in in_window_warnings if "Plaintext" not in m
+        ][-50:]
     else:
-        display_errors = errors
-        display_warnings = warnings
-    
-    # Extract total messages across all streams for better visibility
+        display_error_events = error_events[-50:]
+        display_warning_events = [
+            (ts, m) for ts, m in warning_events if "Plaintext" not in m
+        ][-50:]
+
     total_stream_msgs = sum(s.get("msgs", 0) for s in streams.values())
     total_stream_bytes = sum(s.get("bytes", 0) for s in streams.values())
 
@@ -1261,39 +1265,47 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
     if i_o_timeout_errors > 0:
         nats_issues.append(f"NATS I/O timeout errors: {i_o_timeout_errors} — network partition or slowness detected")
 
-    # Create structured error entries for detailed reporting (use display_errors)
     error_entries = []
-    for i, err in enumerate(display_errors[:50], 1):  # limit to 50 most recent
+    for i, (ts, err) in enumerate(display_error_events, 1):
         error_entries.append({
             "line": i,
             "level": "ERROR",
-            "timestamp": last_ts or "",
+            "timestamp": _normalize_nats_ts(ts),
             "msg": err,
             "category": _categorize_nats_error(err),
         })
-    
+
     warning_entries = []
-    for i, warn in enumerate([w for w in display_warnings if "Plaintext" not in w][:50], 1):
+    for i, (ts, warn) in enumerate(display_warning_events, 1):
         warning_entries.append({
             "line": i,
             "level": "WARN",
-            "timestamp": last_ts or "",
+            "timestamp": _normalize_nats_ts(ts),
             "msg": warn,
             "category": _categorize_nats_error(warn),
         })
-    
+
+    out_of_window_error_samples = [
+        {"timestamp": _normalize_nats_ts(ts), "msg": m}
+        for ts, m in error_events
+        if not _in_window(ts)
+    ][-10:]
+
     return {
         "available": True,
         "first_ts": first_ts,
         "last_ts": last_ts,
         "line_counts": line_counts,
         "total_lines": sum(line_counts.values()),
-        "errors": display_errors,  # Only errors in window (or recent if window not specified)
-        "warnings": [w for w in display_warnings if "Plaintext" not in w],
-        "errors_in_window": errors_in_window if run_window else len(errors),
-        "warnings_in_window": warnings_in_window if run_window else len([w for w in warnings if "Plaintext" not in w]),
-        "total_errors": len(errors),  # All time count
-        "total_warnings": len(warnings),  # All time count
+        "errors": [m for _, m in display_error_events],
+        "warnings": [m for _, m in display_warning_events],
+        "errors_in_window": errors_in_window if run_window else len(error_events),
+        "warnings_in_window": warnings_in_window if run_window else len(
+            [m for _, m in warning_events if "Plaintext" not in m]
+        ),
+        "total_errors": len(error_events),
+        "total_warnings": len(warning_events),
+        "out_of_window_error_samples": out_of_window_error_samples,
         "run_window_start": _win_start or None,
         "run_window_end": _win_end or None,
         "error_entries": error_entries,
@@ -1311,11 +1323,139 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
         "consumer_leaders": consumer_leaders[:20],
         "route_errors": route_errors,
         "dns_failures": dns_failures,
+        "route_errors_all": route_errors_all,
+        "dns_failures_all": dns_failures_all,
         "i_o_timeout_errors": i_o_timeout_errors,
         "consumer_offline": consumer_offline,
         "ipfix_consumer_leader_changes": ipfix_consumer_leader_changes,
         "issues": nats_issues,
+        # Populated later by query_nats_ipfix_consumer when kubeconfig is available.
+        "consumer_num_pending": None,
+        "consumer_num_ack_pending": None,
+        "consumer_info_source": None,
     }
+
+
+def query_nats_ipfix_consumer(
+    kubeconfig: Path,
+    stream: str = "IPFIX-COLLECTOR-1",
+    consumer: str = "IPFIXConsumer1",
+    namespace: str = "ntnx-ncm-datastore",
+) -> dict:
+    """Best-effort live consumer lag via ``nats consumer info`` in nats-box.
+
+    Returns keys ``consumer_num_pending``, ``consumer_num_ack_pending``,
+    ``consumer_info_source``, and optional ``error``. Never raises.
+    """
+    empty = {
+        "consumer_num_pending": None,
+        "consumer_num_ack_pending": None,
+        "consumer_info_source": None,
+        "error": None,
+    }
+    if not kubeconfig or not Path(kubeconfig).is_file():
+        empty["error"] = "kubeconfig missing"
+        return empty
+
+    kc = str(kubeconfig)
+
+    def _kubectl(*args: str, timeout: int = 45) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["kubectl", "--kubeconfig", kc, *args],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+
+    try:
+        # Prefer an already-running nats-box / cpaas-nats-box pod (do not scale).
+        pods = _kubectl(
+            "get", "pods", "-n", namespace, "-o",
+            "jsonpath={.items[*].metadata.name}",
+            timeout=30,
+        )
+        if pods.returncode != 0:
+            empty["error"] = (pods.stderr or "kubectl get pods failed")[:200]
+            return empty
+        names = [p for p in (pods.stdout or "").split() if p]
+        box_pods = [p for p in names if "nats-box" in p.lower()]
+        if not box_pods:
+            box_pods = [p for p in names if re.search(r"cpaas-nats-\d", p)]
+        if not box_pods:
+            empty["error"] = "no nats-box / cpaas-nats pod found"
+            return empty
+        pod = box_pods[0]
+
+        # Try JSON first, then plain text.
+        for use_json in (True, False):
+            cmd = ["exec", "-n", namespace, pod, "--",
+                   "nats", "consumer", "info", stream, consumer]
+            if use_json:
+                cmd.append("--json")
+            result = _kubectl(*cmd, timeout=60)
+            if result.returncode != 0:
+                continue
+            out = (result.stdout or "").strip()
+            if not out:
+                continue
+
+            num_pending = None
+            num_ack = None
+            if use_json:
+                try:
+                    data = json.loads(out)
+                    # nats CLI JSON shapes vary by version.
+                    state = data.get("state") if isinstance(data.get("state"), dict) else {}
+                    num_pending = (
+                        data.get("num_pending")
+                        if data.get("num_pending") is not None
+                        else data.get("NumPending")
+                        if data.get("NumPending") is not None
+                        else state.get("num_pending")
+                        if state.get("num_pending") is not None
+                        else state.get("pending")
+                    )
+                    num_ack = (
+                        data.get("num_ack_pending")
+                        if data.get("num_ack_pending") is not None
+                        else data.get("NumAckPending")
+                        if data.get("NumAckPending") is not None
+                        else data.get("ack_pending")
+                        if data.get("ack_pending") is not None
+                        else state.get("num_ack_pending")
+                    )
+                except json.JSONDecodeError:
+                    continue
+            else:
+                # Text: "Num Pending: 12" / "Unprocessed Messages: 12" / "Ack Floor"...
+                m_pend = re.search(
+                    r"(?:Num Pending|Unprocessed Messages|Num Pending Messages)\s*[:=]\s*([\d,]+)",
+                    out, re.I,
+                )
+                m_ack = re.search(
+                    r"(?:Num Ack Pending|Ack Pending)\s*[:=]\s*([\d,]+)",
+                    out, re.I,
+                )
+                if m_pend:
+                    num_pending = int(m_pend.group(1).replace(",", ""))
+                if m_ack:
+                    num_ack = int(m_ack.group(1).replace(",", ""))
+
+            if num_pending is not None or num_ack is not None:
+                return {
+                    "consumer_num_pending": int(num_pending or 0),
+                    "consumer_num_ack_pending": int(num_ack or 0),
+                    "consumer_info_source": f"kubectl exec {pod} — nats consumer info",
+                    "error": None,
+                    "raw_preview": out[:400],
+                }
+
+        empty["error"] = "nats consumer info returned no parseable pending fields"
+        return empty
+    except subprocess.TimeoutExpired:
+        empty["error"] = "timeout querying nats consumer info"
+        return empty
+    except Exception as exc:  # noqa: BLE001 — best-effort probe
+        empty["error"] = str(exc)[:200]
+        return empty
 
 
 def _categorize_ndp_error(msg: str) -> str:
@@ -1439,6 +1579,7 @@ def parse_data_processor_log(
             lvl_raw = str(d.get("level", ""))
             # Strip ANSI color codes from level field
             lvl = ANSI.sub("", lvl_raw).lower().strip()
+            in_win = _in_window(ts)
             
             # Extract error details for deduplication
             error_field = str(d.get("error", ""))
@@ -1464,15 +1605,26 @@ def parse_data_processor_log(
                         if summary:
                             full_msg += f" ({', '.join(summary)})"
                     errors.append(full_msg)
-                    error_entries.append({"ts": ts, "msg": msg, "error": error_field[:500], "full": True})
+                    # UI error list must respect the analyse window (e.g. Last 1h).
+                    if in_win:
+                        error_entries.append({
+                            "ts": ts, "timestamp": ts, "msg": msg,
+                            "error": error_field[:500], "full": True,
+                            "category": _categorize_ndp_error(msg),
+                        })
                 else:
                     # Subsequent occurrence - store abbreviated
                     seen_errors[error_key] += 1
                     count = seen_errors[error_key]
                     errors.append(f"{msg} (×{count})")
-                    error_entries.append({"ts": ts, "msg": msg, "error": error_field[:100], "full": False, "count": count})
+                    if in_win:
+                        error_entries.append({
+                            "ts": ts, "timestamp": ts, "msg": msg,
+                            "error": error_field[:100], "full": False, "count": count,
+                            "category": _categorize_ndp_error(msg),
+                        })
                 
-                if _in_window(ts):
+                if in_win:
                     errors_in_window += 1
                     
             elif lvl in ("warn", "warning"):
@@ -1482,19 +1634,27 @@ def parse_data_processor_log(
                 if warn_key not in seen_warnings:
                     seen_warnings[warn_key] = 1
                     warnings.append(msg)
-                    warning_entries.append({"ts": ts, "msg": msg, "full": True})
+                    if in_win:
+                        warning_entries.append({
+                            "ts": ts, "timestamp": ts, "msg": msg, "full": True,
+                            "category": _categorize_ndp_error(msg),
+                        })
                 else:
                     seen_warnings[warn_key] += 1
                     count = seen_warnings[warn_key]
                     warnings.append(f"{msg} (×{count})")
-                    warning_entries.append({"ts": ts, "msg": msg, "full": False, "count": count})
+                    if in_win:
+                        warning_entries.append({
+                            "ts": ts, "timestamp": ts, "msg": msg, "full": False,
+                            "count": count, "category": _categorize_ndp_error(msg),
+                        })
                 
-                if _in_window(ts):
+                if in_win:
                     warnings_in_window += 1
 
             # Per-message event counters — only counted within the run window
             # so that stale events from earlier runs don't pollute the report.
-            if _in_window(ts):
+            if in_win:
                 # NATS connection/fetch failures
                 if "Unexpected error pulling from NATS" in msg:
                     nats_pull_errors += 1
@@ -1607,30 +1767,9 @@ def parse_data_processor_log(
         if had_subscription:
             subscribed_replicas += 1
 
-    # error_entries already created during parsing with full deduplication info
-    # Just ensure we have it even if no errors
-    if not error_entries:
-        error_entries = []
-        for i, err in enumerate(errors[:100], 1):  # fallback for any edge cases
-            error_entries.append({
-                "line": i,
-                "level": "ERROR",
-                "timestamp": last_ts or "",
-            "msg": err,
-            "category": _categorize_ndp_error(err),
-        })
-    
-    # warning_entries already created during parsing with full deduplication info
-    if not warning_entries:
-        warning_entries = []
-        for i, warn in enumerate(warnings[:100], 1):
-            warning_entries.append({
-                "line": i,
-            "level": "WARN",
-            "timestamp": last_ts or "",
-            "msg": warn,
-            "category": _categorize_ndp_error(warn),
-        })
+    # error_entries / warning_entries are built only for in-window events above.
+    # Do NOT fall back to dumping the full historical errors list with last_ts —
+    # that made "Last 1h" UIs show Dec-old watch errors stamped with "now".
     
     # Calculate effective consumption
     # If there are NATS pull errors, it means no messages were consumed
@@ -2070,8 +2209,18 @@ def _build_backpressure(
     dp_msg_term: int, dp_all_drop: bool, dp_err_codes: dict,
     ch_max_open: int, ch_inserts: int,
     diis_result: dict | None,
+    consumer_lag: "int | None" = None,
+    consumer_lag_known: bool = False,
+    nats_pending_warn: int = 10,
+    dp_watch_callbacks: int = 0,
+    dp_nats_errors: int = 0,
 ) -> dict:
-    """Build per-component backpressure / health indicator objects."""
+    """Build per-component backpressure / health indicator objects.
+
+    NATS health uses *consumer* lag (ack_pending + unprocessed), not retained
+    stream message count. DIIS open-connection gauge is not treated as an
+    error when ClickHouse inserts succeeded in-window.
+    """
     recv_ratio = recv_pub / recv_batches if recv_batches else 1.0
     ndp_success = 0 if dp_all_drop else (
         (dp_msg_term - sum(dp_err_codes.values())) / dp_msg_term if dp_msg_term else 1.0
@@ -2083,59 +2232,116 @@ def _build_backpressure(
         else:
             return "ok" if val <= ok_thresh else ("warn" if val <= warn_thresh else "error")
 
+    # Consumer lag (preferred). Fall back to unknown — never treat retained
+    # stream msgs as backlog.
+    if consumer_lag_known and consumer_lag is not None:
+        lag_status = _status(consumer_lag, nats_pending_warn, max(nats_pending_warn * 10, 100),
+                             higher_is_better=False)
+        lag_value = f"{consumer_lag:,} consumer pending"
+        lag_detail = (
+            "No consumer backlog (ack_pending + unprocessed = 0)"
+            if consumer_lag == 0
+            else f"Ack pending + unprocessed = {consumer_lag:,}"
+        )
+        lag_pct = min(100, round(consumer_lag / max(nats_pending_warn * 10, 1) * 100, 1))
+        lag_label = "consumer lag %"
+    else:
+        lag_status = "ok" if recv_pub > 0 or nats_msgs >= 0 else "idle"
+        lag_value = f"{nats_msgs:,} msgs in stream"
+        lag_detail = (
+            "Retained stream messages (not consumer lag — consumer info unavailable)"
+        )
+        lag_pct = 0
+        lag_label = "stream retained (info)"
+
+    if dp_all_drop or dp_nats_errors > 0:
+        ndp_status = "error"
+        ndp_value = "100% drop rate" if dp_all_drop else f"{dp_nats_errors} NATS errors"
+        ndp_detail = (
+            f"All {dp_msg_term} msgs dropped — {max(dp_err_codes, key=lambda k: dp_err_codes[k], default='?')}"
+            if dp_all_drop else f"{dp_nats_errors} NATS pull/dispatch errors in window"
+        )
+        ndp_pct = 0
+    elif dp_msg_term == 0 and dp_watch_callbacks > 0:
+        ndp_status = "ok"
+        ndp_value = f"{dp_watch_callbacks} entity updates"
+        ndp_detail = "No drops — entity-watch activity only (not IPFIX throughput)"
+        ndp_pct = 100
+    elif dp_msg_term == 0:
+        ndp_status = "ok" if recv_pub == 0 else "idle"
+        ndp_value = "No terminations"
+        ndp_detail = "No errors observed in window"
+        ndp_pct = 100 if recv_pub == 0 else 0
+    else:
+        ndp_status = _status(ndp_success, 0.99, 0.90)
+        ndp_value = f"{int(ndp_success * 100)}% success"
+        ndp_detail = (
+            f"{sum(dp_err_codes.values())} errors / {dp_msg_term} msgs" if dp_err_codes
+            else "No errors observed"
+        )
+        ndp_pct = round(ndp_success * 100, 1)
+
+    if ch_inserts > 0:
+        diis_status = "ok"
+        diis_value = f"{ch_inserts:,} inserts"
+        diis_detail = (
+            f"{ch_inserts:,} CH inserts in window"
+            + (f"; gauge last saw {ch_max_open} open conn" if ch_max_open > 0
+               else " (open-conn gauge idle between flushes — normal)")
+        )
+        diis_pct = 100
+    elif ch_max_open == 0 and (diis_result or {}).get("available"):
+        diis_status = "error"
+        diis_value = "0 open connections"
+        diis_detail = "Connection pool empty and no CH inserts in window"
+        diis_pct = 0
+    elif ch_max_open > 0:
+        diis_status = "ok"
+        diis_value = f"{ch_max_open} open connections"
+        diis_detail = f"{ch_max_open} open, {ch_inserts:,} inserts"
+        diis_pct = min(100, ch_max_open * 20)
+    else:
+        diis_status = "idle"
+        diis_value = "No DIIS activity"
+        diis_detail = "No inserts observed in window"
+        diis_pct = 0
+
     components = [
         {
             "name": "Receiver Ingestion",
             "icon": "📥",
-            "status": _status(recv_ratio, 0.99, 0.90),
+            "status": _status(recv_ratio, 0.99, 0.90) if recv_batches else "idle",
             "value": f"{recv_pub}/{recv_batches} published",
             "detail": f"Publish ratio: {recv_ratio * 100:.1f}%" if recv_batches else "No batches",
-            "pct": round(recv_ratio * 100, 1),
+            "pct": round(recv_ratio * 100, 1) if recv_batches else 0,
             "pct_label": "publish success",
         },
         {
-            "name": "NATS Stream Lag",
+            "name": "NATS Consumer Lag",
             "icon": "📡",
-            "status": _status(nats_msgs, 100, 10_000, higher_is_better=False),
-            "value": f"{nats_msgs:,} pending",
-            "detail": (
-                "Stream empty — consumer draining normally" if nats_msgs == 0
-                else f"IPFIX-COLLECTOR-1 has {nats_msgs:,} pending messages"
-            ),
-            "pct": min(100, round(nats_msgs / 10_000 * 100, 1)),
-            "pct_label": "stream fill %",
+            "status": lag_status,
+            "value": lag_value,
+            "detail": lag_detail,
+            "pct": lag_pct,
+            "pct_label": lag_label,
         },
         {
             "name": "NDP Processing",
             "icon": "⚙️",
-            "status": "error" if dp_all_drop else _status(ndp_success, 0.99, 0.90),
-            "value": "100% drop rate" if dp_all_drop else (
-                f"{int(ndp_success * 100)}% success" if dp_msg_term else "No messages"
-            ),
-            "detail": (
-                f"All {dp_msg_term} msgs dropped — {max(dp_err_codes, key=lambda k: dp_err_codes[k], default='?')}"
-                if dp_all_drop else (
-                    f"{sum(dp_err_codes.values())} errors / {dp_msg_term} msgs" if dp_err_codes
-                    else "No errors observed"
-                )
-            ),
-            "pct": 0 if dp_all_drop else round(ndp_success * 100, 1),
+            "status": ndp_status,
+            "value": ndp_value,
+            "detail": ndp_detail,
+            "pct": ndp_pct,
             "pct_label": "success rate",
         },
         {
             "name": "DIIS/CH Health",
             "icon": "🗄",
-            "status": (
-                "error" if ch_max_open == 0 and (diis_result or {}).get("available")
-                else ("ok" if ch_max_open > 0 else "idle")
-            ),
-            "value": f"{ch_max_open} open connections",
-            "detail": (
-                "Connection pool empty — DIIS not reaching ClickHouse" if ch_max_open == 0
-                else f"{ch_max_open} open, {ch_inserts:,} inserts"
-            ),
-            "pct": min(100, ch_max_open * 20),
-            "pct_label": "connection pool",
+            "status": diis_status,
+            "value": diis_value,
+            "detail": diis_detail,
+            "pct": diis_pct,
+            "pct_label": "insert / pool health",
         },
     ]
 
@@ -2153,11 +2359,16 @@ def _build_error_drops(
     ch_inserts: int, ch_errors: int,
     ingestion_failures: int = 0, ingestion_failure_flows: int = 0,
 ) -> dict:
-    """Build per-stage error and drop rate summary."""
+    """Build per-stage error and drop rate summary (in-window only)."""
     recv_drops = recv_batches - recv_pub
-    nats_errs = len((nats_result or {}).get("errors", []))
+    # Prefer in-window counters; fall back to entry lists that are already filtered.
+    nats_errs = (nats_result or {}).get("errors_in_window")
+    if nats_errs is None:
+        nats_errs = len((nats_result or {}).get("error_entries") or [])
+    ndp_errs = (dp_result or {}).get("errors_in_window")
+    if ndp_errs is None:
+        ndp_errs = len((dp_result or {}).get("error_entries") or [])
     ndp_drops = sum(dp_err_codes.values()) if dp_err_codes else 0
-    ndp_errs = len((dp_result or {}).get("errors", []))
 
     stages = [
         {
@@ -2173,17 +2384,20 @@ def _build_error_drops(
         {
             "stage": "NATS JetStream",
             "icon": "📡",
-            "errors": nats_errs,
+            "errors": int(nats_errs or 0),
             "drops": 0,
             "total": (nats_result or {}).get("total_streams", 0),
             "drop_rate_pct": 0.0,
-            "note": f"{nats_errs} routing/DNS errors (transient on startup)" if nats_errs > 0 else None,
+            "note": (
+                f"{nats_errs} in-window routing/DNS errors"
+                if nats_errs else None
+            ),
             "dlq": 0,
         },
         {
             "stage": "Data Processor",
             "icon": "⚙️",
-            "errors": ndp_errs,
+            "errors": int(ndp_errs or 0),
             "drops": ndp_drops,
             "total": dp_msg_term,
             "drop_rate_pct": round(ndp_drops / dp_msg_term * 100, 2) if dp_msg_term else 0.0,
@@ -2201,7 +2415,7 @@ def _build_error_drops(
             "total": ch_inserts,
             "drop_rate_pct": 0.0,
             "note": (
-                "0 inserts — upstream drops prevent data reaching DIIS" if ch_inserts == 0
+                "0 inserts — upstream drops prevent data reaching DIIS" if ch_inserts == 0 and recv_pub > 0
                 else f"{ingestion_failures} batch failures ({ingestion_failure_flows:,} flows, retriable)" if ingestion_failures > 0
                 else None
             ),
@@ -2212,7 +2426,7 @@ def _build_error_drops(
     return {
         "stages": stages,
         "total_drops": recv_drops + ndp_drops,
-        "total_errors": len([e for e in recv_errors if e]) + nats_errs + ndp_errs + ch_errors,
+        "total_errors": len([e for e in recv_errors if e]) + int(nats_errs or 0) + int(ndp_errs or 0) + ch_errors,
         "dlq_events": 0,
         "pipeline_drop_rate_pct": round(
             (recv_drops + ndp_drops) / max(recv_batches + dp_msg_term, 1) * 100, 2
@@ -2239,57 +2453,64 @@ def build_pipeline_report(
     recv_errors   = receiver_result.get("error_log_entries", [])
 
     nats_msgs     = (nats_result or {}).get("ipfix_stream_msgs", 0)
-    nats_errors   = (nats_result or {}).get("errors", [])
+    # In-window NATS errors only for active health / stage error boxes.
+    nats_errors_in_window = (nats_result or {}).get("errors_in_window")
+    if nats_errors_in_window is None:
+        nats_errors_in_window = len((nats_result or {}).get("error_entries") or [])
+    nats_errors   = list((nats_result or {}).get("errors") or [])[:5]  # may be historical
     nats_stream_bytes = (nats_result or {}).get("ipfix_stream_bytes", 0)
+    consumer_num_pending = (nats_result or {}).get("consumer_num_pending")
+    consumer_ack_pending = (nats_result or {}).get("consumer_num_ack_pending")
+    consumer_lag_known = (
+        consumer_num_pending is not None or consumer_ack_pending is not None
+    )
+    consumer_lag = None
+    if consumer_lag_known:
+        consumer_lag = int(consumer_num_pending or 0) + int(consumer_ack_pending or 0)
 
     dp_msg_term   = (dp_result or {}).get("msg_terminated", 0)
     dp_msg_outside = (dp_result or {}).get("msg_terminated_outside_window", 0)
-    dp_errors     = (dp_result or {}).get("errors", [])
+    dp_errors_in_window = (dp_result or {}).get("errors_in_window")
+    if dp_errors_in_window is None:
+        dp_errors_in_window = len((dp_result or {}).get("error_entries") or [])
+    dp_errors     = list((dp_result or {}).get("errors") or [])[:5]
     dp_subs       = (dp_result or {}).get("subscription_added", False)
     dp_all_drop   = (dp_result or {}).get("all_messages_dropped", False)
     dp_err_codes  = (dp_result or {}).get("error_codes", {})
     dp_agents     = (dp_result or {}).get("failing_agent_ids", {})
-    # Infer msgs consumed from receiver + NATS stream:
-    #   published - still_in_stream = consumed by NDP (across all replicas)
-    # Successful = consumed - terminated_with_error (within run window)
-    nats_remaining = (nats_result or {}).get("stream_msgs", None)
+    # Infer msgs consumed from receiver + NATS stream retained count (approx).
+    nats_remaining = (nats_result or {}).get("ipfix_stream_msgs", None)
     dp_msgs_consumed = (recv_pub - nats_remaining) if (nats_remaining is not None and recv_pub > 0) else None
     dp_msgs_ok = (dp_msgs_consumed - dp_msg_term) if dp_msgs_consumed is not None else None
-    # Display helpers used in both stages[] and throughput_comparison[]
     dp_effective = (dp_result or {}).get("effective_consumed", 0)
     dp_nats_errors = (dp_result or {}).get("nats_pull_errors", 0)
     dp_watch_callbacks = (dp_result or {}).get("watch_callbacks_processed", 0)
 
-    # Determine what to display for "consumed":
-    # Priority: calculated consumption > inferred from NATS > effective_consumed (watch callbacks) > terminations
-    if dp_msgs_consumed is not None:
-        # Best: calculated from (published - pending)
+    if dp_msgs_consumed is not None and dp_msgs_consumed >= 0:
         _ndp_consumed_display = dp_msgs_consumed
-        _ndp_consumed_note = f"{dp_watch_callbacks} entity updates" if dp_watch_callbacks > 0 else None
-    elif recv_pub > 0 and nats_remaining is not None:
-        # Fallback: inferred from NATS
-        _ndp_consumed_display = recv_pub - nats_remaining
-        _ndp_consumed_note = f"~{recv_pub - nats_remaining} inferred; {dp_watch_callbacks} entity updates" if dp_watch_callbacks > 0 else None
+        _ndp_consumed_note = (
+            f"ℹ️ {dp_watch_callbacks} entity updates" if dp_watch_callbacks > 0 else None
+        )
     elif dp_effective > 0:
-        # Last resort: use watch callbacks but mark as such
         _ndp_consumed_display = dp_effective
-        _ndp_consumed_note = f"⚠ {dp_effective} entity updates (not throughput)" if dp_watch_callbacks > 0 else None
+        _ndp_consumed_note = f"ℹ️ {dp_effective} entity updates"
     else:
         _ndp_consumed_display = dp_msg_term
         _ndp_consumed_note = None
-    
+
     _ndp_dropped_display  = dp_msg_term  # only terminations within run window
 
     ch_inserts    = (diis_result or {}).get("ch_inserts", 0)
     ch_errors     = (diis_result or {}).get("ch_errors", 0)
     ch_max_open   = (diis_result or {}).get("ch_max_open_connections", 0)
 
-    # ── Threshold-based alerts ─────────────────────────────────────────────
+    # ── Threshold-based alerts (in-window only; historical → accordion) ────
     alerts: list[dict] = []
+    historical: list[dict] = []
     THRESHOLDS = {
-        "recv_publish_ratio":   0.95,   # warn if < 95% of batches published
-        "nats_pending_warn":    10_000, # warn if stream has > 10K pending msgs
-        "ch_insert_min":        1,      # error if CH inserts == 0 while receiver active
+        "recv_publish_ratio":   0.95,
+        "nats_consumer_lag_warn": 10,   # warn if consumer pending > 10
+        "ch_insert_min":        1,
     }
 
     if recv_batches > 0 and recv_pub / recv_batches < THRESHOLDS["recv_publish_ratio"]:
@@ -2321,18 +2542,6 @@ def build_pipeline_report(
                 + "The cluster is not registered with the enrichment service."
             ),
         })
-    elif dp_msg_outside > 0 and dp_msg_term == 0:
-        alerts.append({
-            "level": "info",
-            "stage": "Data Processor",
-            "title": f"{dp_msg_outside} historical termination(s) from earlier runs",
-            "detail": (
-                f"{dp_msg_outside} 'Message Terminated' event(s) found outside this run's time window "
-                f"({(dp_result or {}).get('run_window_start', '?')[:19]} → "
-                f"{(dp_result or {}).get('run_window_end', '?')[:19]}). "
-                "They belong to a previous run and do not affect this run's status."
-            ),
-        })
     elif dp_msg_term > 0 and dp_err_codes:
         alerts.append({
             "level": "warn",
@@ -2341,12 +2550,55 @@ def build_pipeline_report(
             "detail": f"Error breakdown: {dict(list(dp_err_codes.items())[:3])}",
         })
 
-    if nats_msgs > THRESHOLDS["nats_pending_warn"]:
+    if dp_msg_outside > 0:
+        historical.append({
+            "kind": "ndp_terminations",
+            "stage": "Data Processor",
+            "title": f"{dp_msg_outside} historical termination(s) from earlier runs",
+            "detail": (
+                f"{dp_msg_outside} 'Message Terminated' event(s) outside this run's window "
+                f"({(dp_result or {}).get('run_window_start', '?')[:19]} → "
+                f"{(dp_result or {}).get('run_window_end', '?')[:19]})."
+            ),
+            "count": dp_msg_outside,
+        })
+
+    nats_hist_errs = int((nats_result or {}).get("total_errors", 0) or 0) - int(nats_errors_in_window or 0)
+    if nats_hist_errs > 0:
+        hist_samples = (nats_result or {}).get("out_of_window_error_samples") or []
+        if not hist_samples:
+            hist_samples = [{"msg": e} for e in nats_errors[:5]]
+        historical.append({
+            "kind": "nats_errors",
+            "stage": "NATS",
+            "title": f"{nats_hist_errs} out-of-window NATS error(s)",
+            "detail": "Legacy/startup NATS log lines outside the selected analyse window.",
+            "count": nats_hist_errs,
+            "samples": [
+                (s.get("msg") if isinstance(s, dict) else s) for s in hist_samples[:5]
+            ],
+        })
+
+    excluded_replicas = (receiver_result.get("fetch") or {}).get("excluded_replicas") or []
+    if excluded_replicas:
+        historical.append({
+            "kind": "excluded_replicas",
+            "stage": "Fetch",
+            "title": f"{len(excluded_replicas)} replica log(s) fully outside window",
+            "detail": "Skipped for merge/analysis because last timestamp precedes --since.",
+            "count": len(excluded_replicas),
+            "samples": [str(x) for x in excluded_replicas[:8]],
+        })
+
+    if consumer_lag_known and consumer_lag is not None and consumer_lag > THRESHOLDS["nats_consumer_lag_warn"]:
         alerts.append({
             "level": "warn",
             "stage": "NATS",
-            "title": "High pending message count",
-            "detail": f"IPFIX-COLLECTOR-1 has {nats_msgs:,} pending messages — consumer may be lagging.",
+            "title": "NATS consumer lag",
+            "detail": (
+                f"IPFIXConsumer1 lag = {consumer_lag:,} "
+                f"(ack_pending={consumer_ack_pending or 0}, unprocessed={consumer_num_pending or 0})."
+            ),
         })
 
     if recv_pub > 0 and ch_inserts == 0 and not dp_all_drop:
@@ -2357,19 +2609,20 @@ def build_pipeline_report(
             "detail": f"0 rows inserted despite {recv_pub} published batches. Check DIIS gRPC connectivity to ClickHouse.",
         })
 
-    if ch_max_open == 0 and (diis_result or {}).get("available"):
+    # Instantaneous open-conn gauge is normal at 0 between flushes when inserts succeeded —
+    # only warn when the pool stayed empty AND no inserts occurred in-window.
+    if ch_max_open == 0 and (diis_result or {}).get("available") and ch_inserts == 0:
         alerts.append({
             "level": "warn",
             "stage": "DIIS",
             "title": "ClickHouse connection pool is empty",
-            "detail": "dbal_ch_open_connections_count stayed at 0 throughout the log period. DIIS may not be connecting to ClickHouse.",
+            "detail": "dbal_ch_open_connections_count stayed at 0 and no inserts occurred in-window.",
         })
-    
-    # Alert for ingestion failures
+
     ingestion_failures = (diis_result or {}).get("ingestion_failures", 0)
     ingestion_failure_flows = (diis_result or {}).get("ingestion_failure_flows", 0)
     retriable_errors = (diis_result or {}).get("retriable_errors", 0)
-    
+
     if ingestion_failures > 0:
         alerts.append({
             "level": "warn" if retriable_errors == ingestion_failures else "error",
@@ -2384,6 +2637,41 @@ def build_pipeline_report(
         })
 
     # ── Per-stage status ───────────────────────────────────────────────────
+    _bytes_label = (
+        f"{nats_stream_bytes / 1048576:.1f} MB" if nats_stream_bytes >= 1048576
+        else f"{nats_stream_bytes / 1024:.1f} KB"
+    )
+    _nats_stream_note = (
+        f"Current stream state: {nats_msgs} msgs in stream ({_bytes_label})"
+        if nats_msgs > 0 else
+        ("Stream empty — consumer acks quickly" if recv_pub > 0 else None)
+    )
+    if consumer_lag_known and consumer_lag is not None:
+        _nats_lag_metric_extra = f"; consumer lag {consumer_lag}"
+    else:
+        _nats_lag_metric_extra = ""
+
+    # NDP stage: entity-updates-only with 0 drops → OK (not warn)
+    if dp_all_drop or dp_nats_errors > 0:
+        _ndp_status = "error"
+        _ndp_note = (
+            f"NATS connection failure: {dp_nats_errors} pull errors"
+            if dp_nats_errors > 0
+            else f"100% drop — {max(dp_err_codes, key=lambda k: dp_err_codes[k], default='?')}"
+        )
+    elif not dp_subs and (dp_result or {}).get("available"):
+        _ndp_status = "error"
+        _ndp_note = "No NATS subscription"
+    elif _ndp_dropped_display == 0 and dp_watch_callbacks > 0:
+        _ndp_status = "ok"
+        _ndp_note = f"ℹ️ {dp_watch_callbacks} entity updates"
+    elif dp_subs or _ndp_consumed_display or recv_pub == 0:
+        _ndp_status = "ok"
+        _ndp_note = _ndp_consumed_note
+    else:
+        _ndp_status = "warn"
+        _ndp_note = _ndp_consumed_note
+
     stages = [
         {
             "name": "PE → Receiver",
@@ -2411,60 +2699,59 @@ def build_pipeline_report(
             "name": "NATS",
             "label": "NATS JetStream (IPFIX-COLLECTOR-1)",
             "icon": "📡",
-            "status": "ok" if nats_msgs >= 0 and recv_pub > 0 else "idle",
+            "status": (
+                "warn" if (consumer_lag_known and consumer_lag is not None
+                           and consumer_lag > THRESHOLDS["nats_consumer_lag_warn"])
+                else ("ok" if recv_pub > 0 or nats_msgs >= 0 else "idle")
+            ),
             "metric": (
                 f"{recv_pub:,} batches published ({recv_bytes_total / 1048576:.1f} MB)"
+                f"{_nats_lag_metric_extra}"
                 if recv_pub > 0
-                else f"{nats_msgs:,} msgs pending"
+                else f"{nats_msgs:,} msgs in stream{_nats_lag_metric_extra}"
             ),
-            "note": (
-                f"Current stream state: {nats_msgs} msgs pending ({nats_stream_bytes / 1048576:.1f} MB)"
-                if recv_pub > 0 and nats_msgs > 0
-                else ("Stream empty — consumer acks quickly" if nats_msgs == 0 and recv_pub > 0 else None)
-            ),
+            "note": _nats_stream_note,
         },
         {
             "name": "Data Processor",
             "label": "NDP (nx-network-log-pipeline)",
             "icon": "⚙️",
-            "status": "error" if (dp_all_drop or dp_nats_errors > 0) else ("ok" if dp_subs and not dp_errors else ("warn" if dp_subs else "error")),
+            "status": _ndp_status,
             "metric": (
                 f"Consumed: {_ndp_consumed_display:,}, Dropped: {_ndp_dropped_display}"
                 + (f" ({dp_msgs_ok} ok)" if dp_msgs_ok is not None and dp_msgs_ok > 0 else "")
                 + (f" ({dp_nats_errors} NATS errors)" if dp_nats_errors > 0 else "")
             ),
-            "note": (
-                f"NATS connection failure: {dp_nats_errors} pull errors (no responders) — 0 consumed"
-                if dp_nats_errors > 0
-                else (
-                    _ndp_consumed_note if _ndp_consumed_note
-                    else (
-                        f"100% drop — {max(dp_err_codes, key=lambda k: dp_err_codes[k], default='?')}"
-                        if dp_all_drop
-                        else (
-                            f"+{dp_msg_outside} terminated in earlier runs (excluded)"
-                            if dp_msg_outside > 0 and not dp_all_drop
-                            else ("No NATS subscription" if not dp_subs else None)
-                        )
-                    )
-                )
-            ),
+            "note": _ndp_note,
         },
         {
             "name": "DIIS → ClickHouse",
             "label": "DIIS (ncm.nx_ipfix_network_logs_3d_raw)",
             "icon": "🗄",
-            "status": "ok" if ch_inserts > 0 and ingestion_failures == 0 else ("warn" if ingestion_failures > 0 or ch_errors == 0 else "error"),
+            "status": (
+                "ok" if ch_inserts > 0 and ingestion_failures == 0
+                else ("warn" if ingestion_failures > 0 else ("error" if recv_pub > 0 else "idle"))
+            ),
             "metric": f"{ch_inserts:,} CH inserts" + (f" ({ingestion_failures} failed)" if ingestion_failures > 0 else ""),
             "note": (
-                "No data inserted (NDP drops all messages upstream)" if ch_inserts == 0
+                "No data inserted (NDP drops all messages upstream)" if ch_inserts == 0 and recv_pub > 0
                 else (f"{ingestion_failure_flows:,} flows failed ingestion (retriable CH errors)" if ingestion_failures > 0 else None)
             ),
         },
     ]
 
-    # ── Root cause heuristic ─────────────────────────────────────────────────
-    root_cause: str
+    # ── Root cause + overall (same evaluation as Component Health) ─────────
+    backpressure = _build_backpressure(
+        recv_batches, recv_pub, nats_msgs,
+        dp_msg_term, dp_all_drop, dp_err_codes,
+        ch_max_open, ch_inserts, diis_result,
+        consumer_lag=consumer_lag,
+        consumer_lag_known=consumer_lag_known,
+        nats_pending_warn=THRESHOLDS["nats_consumer_lag_warn"],
+        dp_watch_callbacks=dp_watch_callbacks,
+        dp_nats_errors=dp_nats_errors,
+    )
+
     if recv_flows == 0:
         root_cause = (
             "PE is not sending IPFIX data to the receiver's gRPC port. "
@@ -2485,38 +2772,37 @@ def build_pipeline_report(
             + (f"Agent ID(s) not registered with enrichment service: {', '.join(agents)}. " if agents else "")
             + "Register the cluster or check the enrichment service configuration."
         )
-    elif dp_msg_outside > 0 and dp_msg_term == 0 and dp_msgs_ok and dp_msgs_ok > 0:
-        _win_note = ""
-        _dp_win_start = (dp_result or {}).get("run_window_start") or ""
-        if _dp_win_start:
-            _win_note = (
-                f" Note: {dp_msg_outside} 'Message Terminated' event(s) in the NDP log "
-                f"pre-date this run ({_dp_win_start[:19]}) and have been excluded."
-            )
-        root_cause = f"Pipeline healthy: {dp_msgs_ok} message(s) processed successfully.{_win_note}"
-    elif nats_msgs == 0 and recv_pub > 0 and dp_msg_term == 0:
-        root_cause = (
-            "Batches were published but the IPFIX-COLLECTOR-1 stream shows 0 messages and NDP consumed 0. "
-            "Verify the stream's subject filter matches 'ipfix.collector.nx'."
-        )
-    elif not dp_subs:
+    elif dp_nats_errors > 0:
+        root_cause = f"NDP could not pull from NATS ({dp_nats_errors} pull errors in window)."
+    elif not dp_subs and (dp_result or {}).get("available"):
         root_cause = "Data Processor has no NATS subscription — pipeline worker did not start."
-    elif ch_inserts == 0 and nats_msgs > 0 and not dp_all_drop:
-        root_cause = "NATS has messages but DIIS is not inserting into ClickHouse — check DIIS gRPC connectivity."
+    elif ch_inserts == 0 and recv_pub > 0 and not dp_all_drop:
+        root_cause = "Batches published but DIIS is not inserting into ClickHouse — check DIIS gRPC connectivity."
+    elif backpressure.get("overall") == "warn":
+        warn_names = [c["name"] for c in backpressure.get("components", []) if c.get("status") == "warn"]
+        root_cause = "Pipeline warning: " + (", ".join(warn_names) if warn_names else "see Component Health.")
+    elif backpressure.get("overall") == "error":
+        err_names = [c["name"] for c in backpressure.get("components", []) if c.get("status") == "error"]
+        root_cause = "Pipeline degraded: " + (", ".join(err_names) if err_names else "see Component Health.")
     else:
         root_cause = "Pipeline appears healthy."
 
-    overall = "healthy" if all(s["status"] == "ok" for s in stages) else (
-        "degraded" if any(s["status"] == "error" for s in stages) else "warn"
-    )
+    # Map component health → end-to-end badge (single source of truth).
+    _bp_overall = backpressure.get("overall", "ok")
+    if any(s["status"] == "error" for s in stages) or _bp_overall == "error":
+        overall = "degraded"
+    elif any(s["status"] == "warn" for s in stages) or _bp_overall == "warn":
+        overall = "warn"
+    else:
+        overall = "healthy"
 
     # ── Cross-pipeline throughput comparison ──────────────────────────────
     throughput_comparison = [
         {"stage": "Received from PE",   "value": recv_flows,            "unit": "flows", "bytes": 0},
-        {"stage": "Published to NATS",  "value": recv_pub,              "unit": "batches", 
+        {"stage": "Published to NATS",  "value": recv_pub,              "unit": "batches",
          "bytes": recv_bytes_total,
          "note": f"{recv_bytes_total / 1048576:.1f} MB published"},
-        {"stage": "NATS Stream Peak",   "value": nats_msgs,             "unit": "msgs",
+        {"stage": "NATS Stream Retained", "value": nats_msgs,           "unit": "msgs",
          "bytes": nats_stream_bytes,
          "note": f"{nats_stream_bytes / 1048576:.1f} MB in stream" if nats_stream_bytes > 0 else None},
         {"stage": "NDP Consumed",       "value": _ndp_consumed_display, "unit": "msgs", "bytes": 0},
@@ -2524,11 +2810,18 @@ def build_pipeline_report(
         {"stage": "CH Inserts",         "value": ch_inserts,            "unit": "rows", "bytes": 0},
     ]
 
+    # In-window NATS/NDP errors for UI cards (not historical dump).
+    nats_err_entries = list((nats_result or {}).get("error_entries") or [])[:5]
+    nats_warn_entries = list((nats_result or {}).get("warning_entries") or [])[:5]
+    dp_err_entries = list((dp_result or {}).get("error_entries") or [])[:5]
+    dp_warn_entries = list((dp_result or {}).get("warning_entries") or [])[:5]
+
     return {
         "overall_status": overall,
         "root_cause": root_cause,
         "stages": stages,
-        "alerts": alerts,
+        "alerts": [a for a in alerts if a.get("level") != "info"],
+        "historical": historical,
         "thresholds": THRESHOLDS,
         "throughput_comparison": throughput_comparison,
         "receiver": {
@@ -2541,8 +2834,14 @@ def build_pipeline_report(
         "nats": {
             "available": bool(nats_result and nats_result.get("available")),
             "stream_msgs": nats_msgs,
-            "errors": nats_errors[:5],
-            "warnings": (nats_result or {}).get("warnings", [])[:5],
+            "stream_bytes": nats_stream_bytes,
+            "consumer_num_pending": consumer_num_pending,
+            "consumer_num_ack_pending": consumer_ack_pending,
+            "consumer_lag": consumer_lag,
+            "consumer_lag_known": consumer_lag_known,
+            "errors": [e.get("msg", e) if isinstance(e, dict) else e for e in nats_err_entries],
+            "warnings": [e.get("msg", e) if isinstance(e, dict) else e for e in nats_warn_entries],
+            "errors_in_window": nats_errors_in_window,
             "cluster_leader": (nats_result or {}).get("cluster_leader"),
             "active_streams": (nats_result or {}).get("active_streams", []),
             "total_streams": (nats_result or {}).get("total_streams", 0),
@@ -2553,14 +2852,22 @@ def build_pipeline_report(
         },
         "data_processor": {
             "available": bool(dp_result and dp_result.get("available")),
+            "pipeline_name": (dp_result or {}).get("pipeline_name"),
             "pipeline": (dp_result or {}).get("pipeline_name"),
+            "stream_name": (dp_result or {}).get("stream_name"),
             "stream": (dp_result or {}).get("stream_name"),
+            "consumer_name": (dp_result or {}).get("consumer_name"),
             "consumer": (dp_result or {}).get("consumer_name"),
             "subject": (dp_result or {}).get("subject"),
+            "worker_count": (dp_result or {}).get("worker_count"),
             "workers": (dp_result or {}).get("worker_count"),
+            "subscription_added": dp_subs,
             "subscription_active": dp_subs,
             "msgs_consumed": dp_msgs_consumed,
             "msgs_successfully_processed": dp_msgs_ok,
+            "effective_consumed": dp_effective,
+            "watch_callbacks_processed": dp_watch_callbacks,
+            "nats_pull_errors": dp_nats_errors,
             "msg_terminated": dp_msg_term,
             "msg_terminated_outside_window": dp_msg_outside,
             "all_messages_dropped": dp_all_drop,
@@ -2575,8 +2882,9 @@ def build_pipeline_report(
             "no_responders_errors": (dp_result or {}).get("no_responders_errors", 0),
             "subscribed_replicas": (dp_result or {}).get("subscribed_replicas", 0),
             "total_replicas": (dp_result or {}).get("total_replicas", 0),
-            "errors": dp_errors[:5],
-            "warnings": (dp_result or {}).get("warnings", [])[:5],
+            "errors": [e.get("msg", e) if isinstance(e, dict) else e for e in dp_err_entries],
+            "warnings": [e.get("msg", e) if isinstance(e, dict) else e for e in dp_warn_entries],
+            "errors_in_window": dp_errors_in_window,
         },
         "diis": {
             "available": bool(diis_result and diis_result.get("available")),
@@ -2598,15 +2906,8 @@ def build_pipeline_report(
             "errors": (diis_result or {}).get("errors", [])[:5],
             "warnings": (diis_result or {}).get("warnings", [])[:5],
         },
-        # ── E2E Latency ─────────────────────────────────────────────────────────
         "e2e_latency": _build_e2e_latency(totals, dp_result, ch_inserts),
-        # ── Backpressure & Health ────────────────────────────────────────────────
-        "backpressure": _build_backpressure(
-            recv_batches, recv_pub, nats_msgs,
-            dp_msg_term, dp_all_drop, dp_err_codes,
-            ch_max_open, ch_inserts, diis_result,
-        ),
-        # ── Error & Drop Rates ───────────────────────────────────────────────────
+        "backpressure": backpressure,
         "error_drops": _build_error_drops(
             recv_batches, recv_pub, recv_errors,
             nats_result, dp_result, dp_msg_term, dp_all_drop, dp_err_codes,
@@ -2717,7 +3018,17 @@ def build(receiver_path: Path, processor_path: Path | None,
             "log_start": records[0][1].get("timestamp") if records else None,
             "log_end": records[-1][1].get("timestamp") if records else None,
             "analysis_since": since.isoformat() if since else None,
-            "analysis_until": until.isoformat() if until else None,
+            # When the user asks for "last Nh" with open end, pin until to analyse time
+            # so the UI can show an exact window (never a literal "now"/"nownow").
+            "analysis_until": (
+                until.isoformat() if until
+                else (fetch_meta or {}).get("analysed_at")
+            ),
+            "requested_window": {
+                "since": since.isoformat() if since else None,
+                "until": until.isoformat() if until else None,
+                "until_is_open": bool(since and not until),
+            },
         },
         "startup": startup,
         "identity": {
@@ -2781,13 +3092,25 @@ def build(receiver_path: Path, processor_path: Path | None,
 
     has_extra = any(_has_files(x) for x in [nats_log, data_processor_log, diis_log])
     if has_extra:
-        # Pass the receiver log's time window to all parsers so stale events
-        # from earlier runs are excluded from counters and error lists
+        # Prefer the user-requested analyse window (--since/--until / Last Nh).
+        # Fall back to receiver log coverage only when no explicit window was set.
+        _user_since = result["source"].get("analysis_since") or ""
+        _user_until = result["source"].get("analysis_until") or ""
         _recv_start = result["source"].get("log_start") or ""
-        _recv_end   = result["source"].get("log_end")   or ""
-        _run_window = (_recv_start, _recv_end) if _recv_start else None
+        _recv_end   = result["source"].get("log_end") or ""
+        _win_start = _user_since or _recv_start
+        _win_end = _user_until or _recv_end
+        _run_window = (_win_start, _win_end) if _win_start else None
         
         _nats_r = parse_nats_log(nats_log, run_window=_run_window) if _has_files(nats_log) else None
+        # Merge best-effort live consumer lag (queried in main via nats-box).
+        _cinfo = (fetch_meta or {}).get("nats_consumer_info") or {}
+        if _nats_r is not None and _cinfo:
+            for _k in ("consumer_num_pending", "consumer_num_ack_pending", "consumer_info_source"):
+                if _cinfo.get(_k) is not None:
+                    _nats_r[_k] = _cinfo.get(_k)
+            if _cinfo.get("error"):
+                _nats_r["consumer_info_error"] = _cinfo.get("error")
         _dp_r   = parse_data_processor_log(data_processor_log, run_window=_run_window) \
                   if _has_files(data_processor_log) else None
         _diis_r = parse_diis_log(diis_log, run_window=_run_window) if _has_files(diis_log) else None
@@ -3359,17 +3682,21 @@ def main() -> None:
         receiver_replica_paths, _recv_bytes = fetch_replica_logs(
             kc, FLUENTD_NAMESPACE, FLUENTD_POD, remote_paths, args.out_dir,
         )
+        _excluded_replicas: list[str] = []
         if _since or _until:
             receiver_replica_paths, _pruned_recv = _prune_replica_files_outside_window(
                 receiver_replica_paths, _since, _until,
             )
             if _pruned_recv:
+                _excluded_replicas.extend(p.name for p in _pruned_recv)
                 log.info(
-                    "Pruned %d/%d receiver replica(s) outside time window",
+                    "Excluded %d/%d receiver replica(s) outside time window "
+                    "(files kept on disk for wider re-analysis)",
                     len(_pruned_recv), len(receiver_replica_paths) + len(_pruned_recv),
                 )
         fetch_meta["log_size_bytes"] = _recv_bytes
         fetch_meta["replica_files"] = [str(p) for p in receiver_replica_paths]
+        fetch_meta["excluded_replicas"] = _excluded_replicas
         # Also create the merged file.log that the analyser reads from
         log.info("Merging %d receiver replica(s) → %s …", len(receiver_replica_paths), receiver_path)
         import tempfile as _tmpmod
@@ -3401,23 +3728,38 @@ def main() -> None:
                 replica_local_paths, total_extra_bytes = fetch_replica_logs(
                     kc, FLUENTD_NAMESPACE, FLUENTD_POD, extra_paths, args.out_dir,
                 )
+                # Keep ALL replicas for NATS / NDP / DIIS. Line-level run_window
+                # filtering drops out-of-range events; excluding whole files here
+                # previously hid in-window data and still let stale errors through.
+                _noted_outside: list[str] = []
                 if _since or _until:
-                    replica_local_paths, _pruned_extra = _prune_replica_files_outside_window(
-                        replica_local_paths, _since, _until,
+                    _kept_extra, _out_extra = _prune_replica_files_outside_window(
+                        list(replica_local_paths), _since, _until,
                     )
-                    if _pruned_extra:
+                    if _out_extra:
+                        _noted_outside = [p.name for p in _out_extra]
                         log.info(
-                            "Pruned %d/%d '%s' replica(s) outside time window",
-                            len(_pruned_extra),
-                            len(replica_local_paths) + len(_pruned_extra),
+                            "Note: %d/%d '%s' replica(s) look fully outside the "
+                            "window — still analysing all %d (window filter applies)",
+                            len(_out_extra),
+                            len(replica_local_paths),
                             kw,
+                            len(replica_local_paths),
                         )
+                        # Still record names for the historical accordion (not skipped).
+                        fetch_meta.setdefault("excluded_replicas", [])
+                        fetch_meta["excluded_replicas"].extend(
+                            f"{kw}:{n} (noted out-of-window, still analysed)"
+                            for n in _noted_outside
+                        )
+                    # Intentionally do not shrink replica_local_paths.
                 fetched_extra.append({
                     "keyword": kw,
                     "replica_files": [str(p) for p in replica_local_paths],
                     "size_bytes": total_extra_bytes,
                     "replicas": len(replica_local_paths),
                     "replica_paths": extra_paths,
+                    "noted_out_of_window": _noted_outside,
                 })
                 log.info(
                     "Extra pod log '%s' saved → %d file(s) in %s",
@@ -3465,6 +3807,26 @@ def main() -> None:
     _nats_paths = _find_extra_list("nats")
     _dp_paths   = _find_extra_list("ncm-network-log-data-processor")
     _diis_paths = _find_extra_list("diis")
+
+    # Best-effort live IPFIX consumer lag (does not scale nats-box).
+    _kc_for_nats = _kubeconfig if _kubeconfig.exists() else None
+    if _kc_for_nats is None and (fetch_meta.get("kubeconfig_file")):
+        _cand = Path(fetch_meta["kubeconfig_file"])
+        if _cand.is_file():
+            _kc_for_nats = _cand
+    if _kc_for_nats is not None:
+        log.info("Querying NATS IPFIX consumer lag (best-effort) …")
+        _cinfo = query_nats_ipfix_consumer(_kc_for_nats)
+        fetch_meta["nats_consumer_info"] = _cinfo
+        if _cinfo.get("consumer_num_pending") is not None or _cinfo.get("consumer_num_ack_pending") is not None:
+            log.info(
+                "NATS consumer lag: pending=%s ack_pending=%s (%s)",
+                _cinfo.get("consumer_num_pending"),
+                _cinfo.get("consumer_num_ack_pending"),
+                _cinfo.get("consumer_info_source"),
+            )
+        elif _cinfo.get("error"):
+            log.info("NATS consumer info unavailable: %s", _cinfo["error"])
 
     if _since or _until:
         log.info(

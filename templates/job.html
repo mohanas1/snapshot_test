@@ -185,6 +185,15 @@
     .status-complete, .status-done { background: #d1fae5; color: #065f46; }
     .status-error { background: #fee2e2; color: #991b1b; }
     .status-aborted { background: #fef3c7; color: #92400e; }
+    .warnbox {
+      background: #fffbeb;
+      border: 1px solid #f59e0b;
+      color: #92400e;
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      margin: 0.75rem 0;
+      font-size: 0.9rem;
+    }
     pre#log {
       background: #1a1c1e; 
       border: 1px solid #444; 
@@ -1082,8 +1091,13 @@
           <button type="button" class="btn btn-danger-cta" id="btn-cancel-job" title="Request stop; finishes current SSH step then exits">Abort job</button>
         </div>
       </div>
+      {% if info.get('job_kind') == 'sc_network_analyzer' %}
+      {# Download log / New run live in the SC export action bar; keep #dl for JS enablement #}
+      <a id="dl" class="btn disabled" href="{{ url_for('download', run_id=run_id) }}" download style="display:none;" aria-hidden="true">Download log</a>
+      {% else %}
       <a id="dl" class="btn disabled" href="{{ url_for('download', run_id=run_id) }}" download>Download log</a>
-      <a class="btn secondary" href="{% if info.get('job_kind') == 'ipfix' %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% elif info.get('job_kind') == 'data_platform_analyzer' %}{{ url_for('data_platform_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
+      <a class="btn secondary" href="{% if info.get('job_kind') == 'ipfix' %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% elif info.get('job_kind') == 'data_platform_analyzer' %}{{ url_for('data_platform_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
+      {% endif %}
     </div>
   </div>
 
@@ -1111,6 +1125,7 @@
   </div>
 
   <div id="run-error" class="errbox" style="display:none;"></div>
+  <div id="run-warning" class="warnbox" style="{% if info.get('warning') %}display:block;{% else %}display:none;{% endif %}">{% if info.get('warning') %}{{ info.get('warning') }}{% endif %}</div>
   <p id="cancel-msg" class="meta" style="display:none;"></p>
   {% if info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer') %}
   <div id="snapshot-info-wrap" class="disk-progress" style="display:block; margin-top: 1rem;">
@@ -1560,22 +1575,33 @@
         <div class="disk-summary-card-value">{{ summary.get('duration') }}s{% if summary.get('duration') == 0 %} <span style="font-size:0.75rem;color:#6b7280;">(1 write)</span>{% endif %}</div>
       </div>
       {% endif %}
+      {% if summary.get('payload_label') or summary.get('payload_mode') %}
+      <div class="disk-summary-card">
+        <div class="disk-summary-card-label">Socket Payload</div>
+        <div class="disk-summary-card-value" style="font-size:0.95rem;">{{ summary.get('payload_label') or summary.get('payload_mode') }}</div>
+        <div class="disk-summary-card-sub">Transferred between VMs each write (not guest disk files)</div>
+      </div>
+      {% endif %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Parallel Execution</div>
         <div class="disk-summary-card-value">{{ 'Yes' if summary.get('parallel') else 'No' }}</div>
       </div>
+      {% if summary.get('traffic_mode') != 'live' and summary.get('tcp_state') %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">TCP State</div>
-        <div class="disk-summary-card-value">{{ summary.get('tcp_state', '—') }}</div>
+        <div class="disk-summary-card-value">{{ summary.get('tcp_state') }}</div>
       </div>
+      {% endif %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Timeout</div>
         <div class="disk-summary-card-value">{{ summary.get('timeout', '—') }}s</div>
       </div>
+      {% if summary.get('traffic_mode') != 'live' %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Update Existing</div>
         <div class="disk-summary-card-value">{{ 'Yes' if summary.get('update_existing') else 'No' }}</div>
       </div>
+      {% endif %}
       {% if summary.get('pattern') and summary.get('pattern') not in ('1:all', 'all:1') %}
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Pattern</div>
@@ -1638,7 +1664,7 @@
           <div class="disk-summary-card-value" id="ipfix-failed-flows" style="color: #dc2626;">—</div>
         </div>
         <div class="disk-summary-card">
-          <div class="disk-summary-card-label">Batches Done</div>
+          <div class="disk-summary-card-label" id="ipfix-batches-label">Batches / Loops</div>
           <div class="disk-summary-card-value" id="ipfix-batches-done">—</div>
         </div>
         <div class="disk-summary-card">
@@ -1656,6 +1682,11 @@
         <div class="disk-summary-card">
           <div class="disk-summary-card-label">Rate Gap</div>
           <div class="disk-summary-card-value" id="ipfix-rate-gap">—</div>
+        </div>
+        <div class="disk-summary-card" style="border-left: 3px solid #b45309; grid-column: span 2;">
+          <div class="disk-summary-card-label">Where time goes</div>
+          <div class="disk-summary-card-value" id="ipfix-bottleneck" style="font-size:0.9rem;font-weight:600;">—</div>
+          <div class="disk-summary-card-sub" id="ipfix-timing-avg"></div>
         </div>
         <div class="disk-summary-card">
           <div class="disk-summary-card-label">ETA</div>
@@ -1767,10 +1798,25 @@
     <!-- Job status badge -->
     <div style="margin-left:auto;font-size:.77rem;color:#6b7280;display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;">
       {% set _src = sc_result.get('source', {}) %}
-      {% if _src.get('analysis_since') or _src.get('analysis_until') %}
-      <span style="background:#fef3c7;color:#92400e;padding:.1rem .5rem;border-radius:4px;font-weight:600;white-space:nowrap;">
-        ⏱ {{ (_src.get('analysis_since') or 'start')[:16].replace('T',' ') }}Z
-        → {{ (_src.get('analysis_until') or 'now')[:16].replace('T',' ') }}{% if not _src.get('analysis_until') %}now{% endif %}
+      {% set _fetch = sc_result.get('fetch', {}) %}
+      {% set _win_since = _src.get('analysis_since') or '' %}
+      {% set _win_until = _src.get('analysis_until') or _fetch.get('analysed_at') or '' %}
+      {% set _log_start = _src.get('log_start') or '' %}
+      {% set _log_end = _src.get('log_end') or '' %}
+      {% if _win_since or _win_until %}
+      <span id="scn-window-badge" style="background:#fef3c7;color:#92400e;padding:.2rem .55rem;border-radius:4px;font-weight:600;line-height:1.35;max-width:42rem;"
+            data-since="{{ _win_since }}" data-until="{{ _win_until }}"
+            data-log-start="{{ _log_start }}" data-log-end="{{ _log_end }}">
+        <span style="display:block;white-space:nowrap;">
+          ⏱ UTC {{ (_win_since or 'start')[:19].replace('T',' ') }} → {{ (_win_until or '—')[:19].replace('T',' ') }}
+        </span>
+        <span class="scn-local-range" style="display:block;font-weight:500;color:#a16207;font-size:.72rem;"></span>
+        {% if _log_start and _win_since and _log_start[:19] > _win_since[:19] %}
+        <span style="display:block;font-weight:500;color:#b45309;font-size:.72rem;">
+          ⚠ Receiver log coverage {{ _log_start[:19].replace('T',' ') }} → {{ (_log_end or '—')[:19].replace('T',' ') }} UTC
+          (shorter than requested window — older fluentd replicas had no data in-range)
+        </span>
+        {% endif %}
       </span>
       {% endif %}
       <span>Job: </span>
@@ -2003,17 +2049,21 @@
   {% set fref   = sc_result.get('fetch', {}) %}
 
   <!-- ══ Sticky Action Bar ══════════════════════════════════════════════════ -->
-  {% if sc_summary.get('output_dir') %}
   <div class="scn-action-bar">
-    <div class="scn-action-bar-title">📥 Export Analysis Reports</div>
+    <div class="scn-action-bar-title">📥 Report actions</div>
     <div class="scn-action-links">
+      {% if sc_summary.get('output_dir') %}
       <a href="{{ url_for('download_sc_analysis_file', run_id=run_id, filename='network_receiver_analysis.json') }}" class="btn btn-secondary">JSON Report</a>
       <a href="{{ url_for('download_sc_analysis_file', run_id=run_id, filename='network_receiver_hourly.csv') }}" class="btn btn-secondary">Hourly CSV</a>
       <a href="{{ url_for('download_sc_analysis_file', run_id=run_id, filename='network_receiver_batches.csv') }}" class="btn btn-secondary">Batches CSV</a>
       <a href="{{ url_for('download_sc_analysis_file', run_id=run_id, filename='network_receiver_analysis.md') }}" class="btn btn-secondary">Markdown</a>
+      {% endif %}
+      <a id="scn-dl-log" class="btn btn-secondary{% if info.status != 'complete' and info.status != 'error' %} disabled{% endif %}"
+         href="{{ url_for('download', run_id=run_id) }}" download
+         {% if info.status != 'complete' and info.status != 'error' %}aria-disabled="true"{% endif %}>Download log</a>
+      <a class="btn btn-secondary" href="{{ url_for('sc_page') }}">New run</a>
     </div>
   </div>
-  {% endif %}
 
   <!-- ══ 0. Pipeline Overview (multi-service) ══════════════════════════════ -->
   {% set pipeline = sc_result.get('pipeline') %}
@@ -2074,7 +2124,8 @@
         </div>
         <div style="font-size:.68rem;color:#6b7280;">{{ st.get('metric','') }}</div>
         {% if st.get('note') %}
-        <div style="font-size:.65rem;color:#b91c1c;margin-top:.15rem;font-style:italic;">{{ st['note'] }}</div>
+        <div style="font-size:.65rem;margin-top:.15rem;font-style:italic;
+          {% if st['note'].startswith('ℹ️') or sc=='ok' %}color:#6b7280;{% elif sc=='warn' %}color:#92400e;{% else %}color:#b91c1c;{% endif %}">{{ st['note'] }}</div>
         {% endif %}
       </div>
       {% if not loop.last %}
@@ -2083,11 +2134,14 @@
       {% endfor %}
     </div>
 
-    <!-- ── Root cause box ── -->
+    <!-- ── Root cause box (styled from unified overall_status) ── -->
     {% if pl_cause %}
-    <div style="background:#fefce8;border:1px solid #fde047;border-radius:8px;padding:.6rem .85rem;
-                margin-bottom:1rem;font-size:.84rem;">
-      <strong>🔍 Root Cause:</strong> {{ pl_cause }}
+    <div style="border-radius:8px;padding:.6rem .85rem;margin-bottom:1rem;font-size:.84rem;
+      {% if pl_status=='healthy' %}background:#f0fdf4;border:1px solid #86efac;color:#166534;
+      {% elif pl_status=='degraded' %}background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;
+      {% else %}background:#fefce8;border:1px solid #fde047;color:#92400e;{% endif %}">
+      <strong>{% if pl_status=='healthy' %}✅{% elif pl_status=='degraded' %}🚨{% else %}🔍{% endif %}
+        {% if pl_status=='healthy' %}Status:{% else %}Root Cause:{% endif %}</strong> {{ pl_cause }}
     </div>
     {% endif %}
 
@@ -2153,16 +2207,36 @@
 
       <!-- ── NATS card ── -->
       {% if pl_nats.get('available') %}
+      {% set _nats_bytes = pl_nats.get('stream_bytes', 0) or 0 %}
+      {% set _nats_bytes_lbl = ('%.1f MB'|format(_nats_bytes / 1048576)) if _nats_bytes >= 1048576 else ('%.1f KB'|format(_nats_bytes / 1024)) %}
       <div style="background:#fff;border:1px solid #ede9fe;border-radius:8px;padding:.8rem;border-top:3px solid #7c3aed;">
         <div style="font-weight:700;font-size:.86rem;color:#7c3aed;margin-bottom:.5rem;">📡 NATS JetStream</div>
         <div style="font-size:.8rem;color:#374151;line-height:1.9;">
-          <div>IPFIX stream msgs: <strong>{{ '{:,}'.format(pl_nats.get('stream_msgs',0)) }}</strong></div>
+          <div>Current stream state:
+            <strong>{{ '{:,}'.format(pl_nats.get('stream_msgs',0)) }}</strong> msgs in stream
+            <span style="color:#6b7280;">({{ _nats_bytes_lbl }})</span>
+          </div>
+          {% if pl_nats.get('consumer_lag_known') %}
+          <div>Consumer lag (Ack Pending + Unprocessed):
+            <strong {% if (pl_nats.get('consumer_lag') or 0) > 10 %}style="color:#b91c1c;"{% endif %}>
+              {{ '{:,}'.format(pl_nats.get('consumer_lag') or 0) }}
+            </strong>
+            <span style="font-size:.72rem;color:#6b7280;">
+              (ack={{ pl_nats.get('consumer_num_ack_pending') or 0 }},
+               unprocessed={{ pl_nats.get('consumer_num_pending') or 0 }})
+            </span>
+          </div>
+          {% else %}
+          <div style="font-size:.74rem;color:#6b7280;">Consumer lag: unavailable (retained msgs ≠ backlog)</div>
+          {% endif %}
           <div>Total streams: <strong>{{ pl_nats.get('total_streams',0) }}</strong></div>
-          <div>Cluster leader: <strong>{{ pl_nats.get('cluster_leader') or '—' }}</strong></div>
+          {% if pl_nats.get('cluster_leader') %}
+          <div>Cluster leader: <strong>{{ pl_nats.get('cluster_leader') }}</strong></div>
+          {% endif %}
           {% if pl_nats.get('dns_failures', 0) > 0 %}
           <div style="color:#b91c1c;font-weight:600;">⚠ DNS routing broken: {{ pl_nats.get('dns_failures') }} node(s) unresolvable — cluster split</div>
           {% elif pl_nats.get('route_errors', 0) > 0 %}
-          <div style="color:#d97706;">⚠ Route errors (startup): {{ pl_nats.get('route_errors') }}</div>
+          <div style="color:#d97706;">⚠ Route errors (in window): {{ pl_nats.get('route_errors') }}</div>
           {% endif %}
           {% if pl_nats.get('consumer_offline') %}
           <div style="color:#d97706;">⚠ IPFIXConsumer1 was offline (NDP subscription retries triggered)</div>
@@ -2208,11 +2282,19 @@
           ⚙️ Network Log Data Processor
         </div>
         <div style="font-size:.8rem;color:#374151;line-height:1.9;">
-          <div>Pipeline: <strong>{{ pl_dp.get('pipeline_name') or '—' }}</strong></div>
-          <div>Stream/Consumer: <strong>{{ pl_dp.get('stream_name') or '—' }} / {{ pl_dp.get('consumer_name') or '—' }}</strong></div>
-          <div>Subject: <strong style="font-family:monospace;">{{ pl_dp.get('subject') or '—' }}</strong></div>
-          <div>Workers: <strong>{{ pl_dp.get('worker_count') or '—' }}</strong></div>
-          <div>Subscribed: <strong>{{ '✅ yes' if pl_dp.get('subscription_added') else '❌ no' }}</strong></div>
+          {% if pl_dp.get('pipeline_name') or pl_dp.get('pipeline') %}
+          <div>Pipeline: <strong>{{ pl_dp.get('pipeline_name') or pl_dp.get('pipeline') }}</strong></div>
+          {% endif %}
+          {% if pl_dp.get('stream_name') or pl_dp.get('stream') or pl_dp.get('consumer_name') or pl_dp.get('consumer') %}
+          <div>Stream/Consumer: <strong>{{ pl_dp.get('stream_name') or pl_dp.get('stream') or '?' }} / {{ pl_dp.get('consumer_name') or pl_dp.get('consumer') or '?' }}</strong></div>
+          {% endif %}
+          {% if pl_dp.get('subject') %}
+          <div>Subject: <strong style="font-family:monospace;">{{ pl_dp.get('subject') }}</strong></div>
+          {% endif %}
+          {% if pl_dp.get('worker_count') or pl_dp.get('workers') %}
+          <div>Workers: <strong>{{ pl_dp.get('worker_count') or pl_dp.get('workers') }}</strong></div>
+          {% endif %}
+          <div>Subscribed: <strong>{{ '✅ yes' if (pl_dp.get('subscription_added') or pl_dp.get('subscription_active')) else '❌ no' }}</strong></div>
           {% if pl_dp.get('total_replicas', 0) > 0 %}
           <div>Replicas subscribed:
             <strong {% if pl_dp.get('subscribed_replicas',0) < pl_dp.get('total_replicas',0) %}style="color:#b91c1c;"{% endif %}>
@@ -2249,11 +2331,6 @@
           {% if pl_dp.get('msg_terminated', 0) > 0 %}
           <div style="margin-top:.3rem;">Dropped (this run): <strong style="color:#b91c1c;">{{ pl_dp.get('msg_terminated') }}</strong>
             <span style="font-size:.74rem;color:#6b7280;">(terminated/error)</span></div>
-          {% endif %}
-          {% if pl_dp.get('msg_terminated_outside_window', 0) > 0 %}
-          <div style="font-size:.74rem;color:#6b7280;margin-top:.15rem;">
-            ℹ {{ pl_dp.get('msg_terminated_outside_window') }} terminated event(s) from earlier runs — excluded from this report
-          </div>
           {% endif %}
           {% if pl_dp.get('termination_rate_per_hour') and pl_dp.get('msg_terminated', 0) > 0 %}
           <div>Drop rate: <strong>{{ pl_dp.get('termination_rate_per_hour') }}/hr</strong></div>
@@ -2296,9 +2373,7 @@
         <!-- Sample termination events -->
         {% if pl_dp.get('termination_events') %}
         <details style="margin-top:.5rem;">
-          <summary style="cursor:pointer;font-size:.76rem;color:#6b7280;list-style:none;">▶ Termination events ({{ pl_dp.get('msg_terminated',0) }} this run
-            {%- if pl_dp.get('msg_terminated_outside_window', 0) > 0 %}, +{{ pl_dp.get('msg_terminated_outside_window') }} historical{% endif -%}
-            , showing {{ pl_dp.get('termination_events',[])|length }})</summary>
+          <summary style="cursor:pointer;font-size:.76rem;color:#6b7280;list-style:none;">▶ Termination events ({{ pl_dp.get('msg_terminated',0) }} this run, showing {{ pl_dp.get('termination_events',[])|length }})</summary>
           <div class="table-scroll-container" style="max-height:200px;margin-top:.4rem;">
             <table data-sortable style="width:100%;border-collapse:collapse;font-size:.72rem;">
               <thead><tr>
@@ -2327,7 +2402,9 @@
       <div style="background:#fff;border:1px solid #fee2e2;border-radius:8px;padding:.8rem;border-top:3px solid #dc2626;">
         <div style="font-weight:700;font-size:.86rem;color:#dc2626;margin-bottom:.5rem;">🗄 DIIS → ClickHouse</div>
         <div style="font-size:.8rem;color:#374151;line-height:1.9;">
-          <div>CH table: <span style="font-family:monospace;font-size:.74rem;">{{ pl_diis.get('ch_table') or '—' }}</span></div>
+          {% if pl_diis.get('ch_table') %}
+          <div>CH table: <span style="font-family:monospace;font-size:.74rem;">{{ pl_diis.get('ch_table') }}</span></div>
+          {% endif %}
           <div>CH inserts:
             <strong {% if pl_diis.get('ch_inserts',0)==0 %}style="color:#b91c1c;"{% endif %}>
               {{ '{:,}'.format(pl_diis.get('ch_inserts',0)) }} rows
@@ -2338,12 +2415,21 @@
             <span style="font-size:.75rem;color:#6b7280;"> ({{ pl_diis.get('metrics_completed') }} batches completed)</span>
             {% endif %}
           </div>
-          <div>CH open connections: <strong {% if pl_diis.get('ch_max_open_connections',0)==0 %}style="color:#b91c1c;"{% endif %}>
-            {{ pl_diis.get('ch_max_open_connections',0) }}
-          </strong></div>
+          <div>CH open connections:
+            <strong {% if pl_diis.get('ch_max_open_connections',0)==0 and pl_diis.get('ch_inserts',0)==0 %}style="color:#b91c1c;"{% endif %}>
+              {{ pl_diis.get('ch_max_open_connections',0) }}
+            </strong>
+            {% if pl_diis.get('ch_max_open_connections',0)==0 and pl_diis.get('ch_inserts',0) > 0 %}
+            <span style="font-size:.72rem;color:#6b7280;"> (gauge idle between flushes — normal)</span>
+            {% endif %}
+          </div>
           <div>CH idle connections: <strong>{{ pl_diis.get('ch_max_idle_connections',0) }}</strong></div>
-          <div>gRPC port: <strong>{{ pl_diis.get('grpc_port') or '—' }}</strong></div>
+          {% if pl_diis.get('grpc_port') %}
+          <div>gRPC port: <strong>{{ pl_diis.get('grpc_port') }}</strong></div>
+          {% endif %}
+          {% if pl_diis.get('gauge_updates', 0) %}
           <div>Gauge updates: <strong>{{ '{:,}'.format(pl_diis.get('gauge_updates',0)) }}</strong></div>
+          {% endif %}
           {% if pl_diis.get('per_flow_byte_missing', 0) > 0 %}
           <div style="color:#d97706;">⚠ PerFlowByte metric missing: {{ '{:,}'.format(pl_diis.get('per_flow_byte_missing',0)) }} flows</div>
           {% endif %}
@@ -2680,7 +2766,7 @@
 
   <!-- ══ 6. Stage-Level Errors & Gaps ════════════════════════════════════════ -->
   
-  {# Get stage-specific errors from pipeline results #}
+  {# In-window stage errors only (parsers already window-filter error_entries) #}
   {% set recv_errors = errs %}
   {% set nats_errors = sc_result.get('_nats_parse', {}).get('error_entries', []) %}
   {% set nats_warns = sc_result.get('_nats_parse', {}).get('warning_entries', []) %}
@@ -2688,10 +2774,18 @@
   {% set ndp_warns = sc_result.get('_dp_parse', {}).get('warning_entries', []) %}
   {% set diis_errors = sc_result.get('_diis_parse', {}).get('error_entries', []) %}
   {% set diis_warns = sc_result.get('_diis_parse', {}).get('warning_entries', []) %}
+  <style>
+    .scn-err-msg{cursor:pointer;max-width:28rem;}
+    .scn-err-msg .scn-err-full{display:none;white-space:pre-wrap;word-break:break-word;}
+    .scn-err-msg.expanded .scn-err-trunc{display:none;}
+    .scn-err-msg.expanded .scn-err-full{display:inline;}
+  </style>
   
   <!-- Stage-Level Error Boxes -->
   <div style="margin-bottom:1.5rem;">
-    <div style="font-size:1.1rem;font-weight:700;color:#1e293b;margin-bottom:1rem;">⚠️ Pipeline Stage Errors</div>
+    <div style="font-size:1.1rem;font-weight:700;color:#1e293b;margin-bottom:1rem;">⚠️ Pipeline Stage Errors
+      <span style="font-size:.72rem;font-weight:500;color:#6b7280;margin-left:.4rem;">(in-window only)</span>
+    </div>
     <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:1rem;">
       
       <!-- Receiver Errors -->
@@ -2709,10 +2803,14 @@
             </thead>
             <tbody>
               {% for e in recv_errors[:25] %}
+              {% set _em = e.get('msg','') or '' %}
               <tr>
                 <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (e.get('timestamp','') or '')[:19] }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('msg','—')[:60] }}{% if e.get('msg','') |length > 60 %}…{% endif %}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;">{{ (e.get('fields',{}).get('error',''))[:50] }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _em|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _em[:60] }}{% if _em|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _em }}</span>
+                </td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;" title="{{ (e.get('fields',{}) or {}).get('error','')|e }}">{{ ((e.get('fields',{}) or {}).get('error',''))[:50] }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -2742,19 +2840,27 @@
             </thead>
             <tbody>
               {% for e in nats_errors[:15] %}
+              {% set _em = e.get('msg','') or '' %}
               <tr>
                 <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (e.get('timestamp','') or '')[:19] }}</td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#dc2626;font-weight:600;">ERROR</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('msg','—')[:60] }}{% if e.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _em|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _em[:60] }}{% if _em|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _em }}</span>
+                </td>
               </tr>
               {% endfor %}
               {% for w in nats_warns[:10] %}
+              {% set _wm = w.get('msg','') or '' %}
               <tr>
                 <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (w.get('timestamp','') or '')[:19] }}</td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#f59e0b;">WARN</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('msg','—')[:60] }}{% if w.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _wm|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _wm[:60] }}{% if _wm|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _wm }}</span>
+                </td>
               </tr>
               {% endfor %}
             </tbody>
@@ -2777,6 +2883,7 @@
             <thead style="position:sticky;top:0;background:#fff5f5;">
               <tr>
                 <th style="padding:.3rem;border:1px solid #fca5a5;text-align:left;white-space:nowrap;">Timestamp (UTC)</th>
+                <th style="padding:.3rem;border:1px solid #fca5a5;text-align:left;white-space:nowrap;">Browser time</th>
                 <th style="padding:.3rem;border:1px solid #fca5a5;text-align:left;">Level</th>
                 <th style="padding:.3rem;border:1px solid #fca5a5;text-align:left;">Category</th>
                 <th style="padding:.3rem;border:1px solid #fca5a5;text-align:left;">Message</th>
@@ -2784,19 +2891,31 @@
             </thead>
             <tbody>
               {% for e in ndp_errors[:15] %}
+              {% set _ndp_ts = e.get('timestamp') or e.get('ts') or '' %}
+              {% set _em = e.get('msg','') or '' %}
               <tr>
-                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (e.get('timestamp','') or '')[:19] }}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ _ndp_ts[:19].replace('T',' ') }}</td>
+                <td class="scn-ts-local" data-utc="{{ _ndp_ts }}" style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;color:#6b7280;"></td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#dc2626;font-weight:600;">ERROR</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('msg','—')[:60] }}{% if e.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _em|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _em[:60] }}{% if _em|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _em }}</span>
+                </td>
               </tr>
               {% endfor %}
               {% for w in ndp_warns[:10] %}
+              {% set _ndp_ts = w.get('timestamp') or w.get('ts') or '' %}
+              {% set _wm = w.get('msg','') or '' %}
               <tr>
-                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (w.get('timestamp','') or '')[:19] }}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ _ndp_ts[:19].replace('T',' ') }}</td>
+                <td class="scn-ts-local" data-utc="{{ _ndp_ts }}" style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;color:#6b7280;"></td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#f59e0b;">WARN</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('msg','—')[:60] }}{% if w.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _wm|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _wm[:60] }}{% if _wm|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _wm }}</span>
+                </td>
               </tr>
               {% endfor %}
             </tbody>
@@ -2826,19 +2945,27 @@
             </thead>
             <tbody>
               {% for e in diis_errors[:15] %}
+              {% set _em = e.get('msg','') or '' %}
               <tr>
                 <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (e.get('timestamp','') or '')[:19] }}</td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#dc2626;font-weight:600;">ERROR</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('msg','—')[:60] }}{% if e.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ e.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _em|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _em[:60] }}{% if _em|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _em }}</span>
+                </td>
               </tr>
               {% endfor %}
               {% for w in diis_warns[:10] %}
+              {% set _wm = w.get('msg','') or '' %}
               <tr>
                 <td style="padding:.3rem;border:1px solid #fee2e2;font-family:monospace;font-size:.7rem;white-space:nowrap;">{{ (w.get('timestamp','') or '')[:19] }}</td>
                 <td style="padding:.3rem;border:1px solid #fee2e2;color:#f59e0b;">WARN</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category','—') }}</td>
-                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('msg','—')[:60] }}{% if w.get('msg','') |length > 60 %}…{% endif %}</td>
+                <td style="padding:.3rem;border:1px solid #fee2e2;">{{ w.get('category') or '' }}</td>
+                <td class="scn-err-msg" style="padding:.3rem;border:1px solid #fee2e2;" title="{{ _wm|e }}" onclick="this.classList.toggle('expanded')">
+                  <span class="scn-err-trunc">{{ _wm[:60] }}{% if _wm|length > 60 %}…{% endif %}</span>
+                  <span class="scn-err-full">{{ _wm }}</span>
+                </td>
               </tr>
               {% endfor %}
             </tbody>
@@ -2862,9 +2989,48 @@
       <div class="scn-sec-title">
         🕳️ Receive Gaps{% if gaps %} <span class="scn-badge" style="background:#fff7ed;color:#c2410c;">{{ gaps|length }}</span>{% endif %}
         <span class="scn-info-icon"
-              data-tooltip="A receive gap is an unexpected silence in data ingestion: no new batches arrive for longer than the normal 100–130 s polling interval. May indicate network issues, pod restarts, or upstream throttling. Yellow = 2–5 min · Red = &gt;5 min.">i</span>
+              data-tooltip="Intervals outside the normal 100–130 s polling cadence. Short (&lt;15s) periodic intervals are collapsed by default; gaps ≥15s are highlighted. Yellow = 2–5 min · Red = &gt;5 min.">i</span>
       </div>
       {% if gaps %}
+      {% set gap_ns = namespace(short=0, short_min=None, short_max=None, long=0) %}
+      {% for g in gaps %}
+        {% set gs = g.get('gap_seconds', 0) or 0 %}
+        {% if gs < 15 %}
+          {% set gap_ns.short = gap_ns.short + 1 %}
+          {% if gap_ns.short_min is none or gs < gap_ns.short_min %}{% set gap_ns.short_min = gs %}{% endif %}
+          {% if gap_ns.short_max is none or gs > gap_ns.short_max %}{% set gap_ns.short_max = gs %}{% endif %}
+        {% else %}
+          {% set gap_ns.long = gap_ns.long + 1 %}
+        {% endif %}
+      {% endfor %}
+      {% if gap_ns.short > 0 %}
+      <div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:7px;padding:.45rem .7rem;margin:.5rem 0;font-size:.8rem;color:#6b7280;">
+        {{ gap_ns.short }} normal batch interval{{ 's' if gap_ns.short != 1 else '' }}
+        ({{ '%.0f'|format(gap_ns.short_min or 0) }}s–{{ '%.0f'|format(gap_ns.short_max or 0) }}s) hidden
+        <details style="display:inline;margin-left:.35rem;">
+          <summary style="cursor:pointer;color:#3b82f6;display:inline;">show</summary>
+          <div class="table-scroll-container" style="max-height:180px;margin-top:.4rem;">
+            <table style="width:100%;border-collapse:collapse;font-size:.76rem;">
+              <thead><tr>
+                <th style="text-align:left;padding:.25rem;">Duration</th>
+                <th style="text-align:left;padding:.25rem;">Start</th>
+                <th style="text-align:left;padding:.25rem;">End</th>
+              </tr></thead>
+              <tbody>
+              {% for g in gaps if (g.get('gap_seconds',0) or 0) < 15 %}
+              <tr style="border-top:1px solid #f3f4f6;">
+                <td style="padding:.25rem;">{{ '%.0f'%g.get('gap_seconds',0) }}s</td>
+                <td style="padding:.25rem;font-family:monospace;">{{ (g.get('from') or '')[:19] }}</td>
+                <td style="padding:.25rem;font-family:monospace;">{{ (g.get('to') or '')[:19] }}</td>
+              </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+      {% endif %}
+      {% if gap_ns.long > 0 %}
       <div class="table-scroll-container" style="max-height:400px;margin-top:.5rem;">
         <table data-sortable style="width:100%;border-collapse:collapse;">
           <thead>
@@ -2878,7 +3044,7 @@
             </tr>
           </thead>
           <tbody>
-          {% for g in gaps %}
+          {% for g in gaps if (g.get('gap_seconds',0) or 0) >= 15 %}
           {% set gap_min = g.get('gap_seconds',0) / 60 %}
           {% set sev_class = 'scn-gap-crit' if gap_min > 5 else ('scn-gap-warn' if gap_min > 2 else 'scn-gap-mild') %}
           {% set icon = '🔴' if gap_min > 5 else ('🟡' if gap_min > 2 else '🟢') %}
@@ -2897,6 +3063,9 @@
           </tbody>
         </table>
       </div>
+      {% elif gap_ns.short > 0 %}
+      <div style="color:#6b7280;font-size:.88rem;margin-top:.35rem;">No gaps ≥15s — only short periodic intervals above.</div>
+      {% endif %}
       {% else %}
       <div style="color:#6b7280;font-size:.88rem;">No abnormal gaps (outside 100–130 s window) detected.</div>
       {% endif %}
@@ -3017,6 +3186,35 @@
       {% endif %}
     </details>
   </div>
+  {% endif %}
+
+  <!-- ══ Historical / Out-of-Window (collapsed) ══════════════════════════════ -->
+  {% set pl_hist = (pipeline or {}).get('historical', []) if pipeline else [] %}
+  {% if pl_hist %}
+  <details class="scn-sec" style="margin-top:.5rem;background:#fafafa;">
+    <summary style="cursor:pointer;font-size:.92rem;font-weight:700;color:#6b7280;list-style:none;display:flex;align-items:center;gap:.5rem;">
+      🗂 Historical / Out-of-Window Events
+      <span class="scn-badge" style="background:#f3f4f6;color:#6b7280;">{{ pl_hist|length }}</span>
+      <span style="font-size:.72rem;font-weight:500;color:#9ca3af;">(hidden by default — not part of in-window health)</span>
+    </summary>
+    <div style="margin-top:.75rem;display:flex;flex-direction:column;gap:.55rem;">
+      {% for h in pl_hist %}
+      <div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:.65rem .8rem;font-size:.82rem;">
+        <div style="font-weight:700;color:#374151;">[{{ h.get('stage','') }}] {{ h.get('title','') }}</div>
+        {% if h.get('detail') %}
+        <div style="color:#6b7280;margin-top:.2rem;font-size:.78rem;">{{ h.get('detail') }}</div>
+        {% endif %}
+        {% if h.get('samples') %}
+        <ul style="margin:.35rem 0 0;padding-left:1.1rem;color:#6b7280;font-size:.74rem;font-family:monospace;">
+          {% for s in h.get('samples', [])[:5] %}
+          <li style="margin-bottom:.15rem;">{{ s }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </details>
   {% endif %}
 
 
@@ -3388,6 +3586,41 @@
     var _refreshTimer = null;
     var _refreshInterval = 0;   // seconds, 0 = off
     var _refreshedAt = Date.now();
+
+    function scnPad2(n) { return (n < 10 ? '0' : '') + n; }
+    function scnFmtLocal(iso) {
+      // Same pattern as UTC column: YYYY-MM-DD HH:MM:SS (browser local)
+      if (!iso) return '';
+      var raw = String(iso).trim();
+      if (!raw) return '';
+      if (!/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) raw += 'Z';
+      var ms = Date.parse(raw);
+      if (Number.isNaN(ms)) return '';
+      var dt = new Date(ms);
+      return dt.getFullYear() + '-' + scnPad2(dt.getMonth() + 1) + '-' + scnPad2(dt.getDate())
+        + ' ' + scnPad2(dt.getHours()) + ':' + scnPad2(dt.getMinutes()) + ':' + scnPad2(dt.getSeconds());
+    }
+
+    function scnFillLocalTimestamps() {
+      document.querySelectorAll('.scn-ts-local[data-utc]').forEach(function(el) {
+        var local = scnFmtLocal(el.getAttribute('data-utc'));
+        el.textContent = local || '—';
+      });
+      var badge = document.getElementById('scn-window-badge');
+      if (badge) {
+        var sinceLocal = scnFmtLocal(badge.getAttribute('data-since'));
+        var untilLocal = scnFmtLocal(badge.getAttribute('data-until'));
+        var rangeEl = badge.querySelector('.scn-local-range');
+        if (rangeEl && (sinceLocal || untilLocal)) {
+          rangeEl.textContent = 'Local ' + (sinceLocal || 'start') + ' → ' + (untilLocal || '—');
+        }
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', scnFillLocalTimestamps);
+    } else {
+      scnFillLocalTimestamps();
+    }
 
     /* ── Time-range filter ── */
     window.scnSetRange = function(hours) {
@@ -7187,7 +7420,9 @@
       badge.textContent = st;
       badge.className = 'status status-' + st;
       const done = (st === 'complete' || st === 'done' || st === 'error' || st === 'aborted');
-      dl.classList.toggle('disabled', !done);
+      if (dl) dl.classList.toggle('disabled', !done);
+      const scnDl = document.getElementById('scn-dl-log');
+      if (scnDl) scnDl.classList.toggle('disabled', !done);
       hint.textContent = done ? 'Run finished.' : 'Updating every 2s…';
       if (done) hint.textContent += ' You can download the full log.';
       setCancelVisible(st);
@@ -7593,11 +7828,20 @@
       if (!logText && !liveStats) return;
 
       // ── Determine stats: prefer server-side counters, fallback to regex ──
-      let totalFlows = 0, totalBatches = 0, completedBatches = 0;
+      let totalFlows = 0, planFlows = 0, totalBatches = 0, completedBatches = 0;
       let successfulFlows = 0, failedFlows = 0, completedFlows = 0, elapsedSec = 0;
-      let askedRate = 0, actualRateSec = 0;
+      let askedRate = 0, actualRateSec = 0, overallRateSec = 0;
+      let loopCount = 1, loopsDone = 0, currentLoop = 1, ratePaced = false;
+      let bottleneck = '', bottleneckDetail = '', timingAvg = null;
+
+      try {
+        const summ = {{ (info.get('summary') or {}) | tojson }};
+        loopCount = Number(summ.loop_count || 1) || 1;
+        ratePaced = Number(summ.rate || 0) > 0;
+      } catch (e) {}
 
       if (liveStats && typeof liveStats === 'object') {
+        planFlows       = Number(liveStats.plan_flows       || 0);
         totalFlows      = Number(liveStats.total_flows      || 0);
         totalBatches    = Number(liveStats.total_batches    || 0);
         completedBatches= Number(liveStats.completed_batches|| 0);
@@ -7607,6 +7851,14 @@
         elapsedSec      = Number(liveStats.elapsed_sec      || 0);
         askedRate       = Number(liveStats.asked_rate_per_sec || 0);
         actualRateSec   = Number(liveStats.actual_rate_per_sec || 0);
+        overallRateSec  = Number(liveStats.overall_rate_per_sec || 0);
+        loopCount       = Number(liveStats.loop_count || loopCount) || 1;
+        loopsDone       = Number(liveStats.loops_done || 0);
+        currentLoop     = Number(liveStats.current_loop || 1) || 1;
+        ratePaced       = !!(liveStats.rate_paced || ratePaced);
+        bottleneck      = String(liveStats.bottleneck || '');
+        bottleneckDetail= String(liveStats.bottleneck_detail || '');
+        timingAvg       = liveStats.timing_avg || null;
       }
 
       // Asked rate from job summary (static card / live card)
@@ -7617,24 +7869,48 @@
 
       // Fallback: regex parse log tail (always try to fill zeros from log)
       if (logText) {
-        if (!totalFlows) {
+        if (!planFlows) {
           const builtM = logText.match(/Built (\d+) flows/);
           const planM  = logText.match(/Plan:\s*(\d+) flows/);
-          if (builtM) totalFlows = parseInt(builtM[1], 10);
-          else if (planM) totalFlows = parseInt(planM[1], 10);
+          if (builtM) planFlows = parseInt(builtM[1], 10);
+          else if (planM) planFlows = parseInt(planM[1], 10);
         }
+        if (!totalFlows && planFlows) totalFlows = planFlows * Math.max(1, loopCount);
         if (!totalBatches) {
-          const bm = logText.match(/batches=(\d+)/);
-          if (bm) totalBatches = parseInt(bm[1], 10);
-          // Also scan Batch X/Y headers
-          const wavesM = logText.match(/Batch \d+\/(\d+)/g);
-          if (wavesM && wavesM.length > 0) {
-            const last = wavesM[wavesM.length - 1].match(/Batch \d+\/(\d+)/);
-            if (last) totalBatches = Math.max(totalBatches, parseInt(last[1], 10));
+          if (ratePaced) {
+            totalBatches = Math.max(1, loopCount);
+          } else {
+            const bm = logText.match(/\bbatches=(\d+)\b/);
+            if (bm) totalBatches = parseInt(bm[1], 10) * Math.max(1, loopCount);
           }
         }
         if (!completedBatches) {
           completedBatches = (logText.match(/Batch \d+\/\d+ done/g) || []).length;
+        }
+        if (!loopsDone) {
+          const loopDoneM = logText.match(/\[LOOP\s+(\d+)\/(\d+)\] Done/g);
+          if (loopDoneM && loopDoneM.length) {
+            const last = loopDoneM[loopDoneM.length - 1].match(/\[LOOP\s+(\d+)\/(\d+)\]/);
+            if (last) { loopsDone = parseInt(last[1], 10); loopCount = parseInt(last[2], 10); }
+          }
+        }
+        if (!bottleneck) {
+          const bnM = logText.match(/\[RATE\] bottleneck=(\S+)\s*\(([^)]*)\)/g);
+          if (bnM && bnM.length) {
+            const last = bnM[bnM.length - 1].match(/bottleneck=(\S+)\s*\(([^)]*)\)/);
+            if (last) { bottleneck = last[1]; bottleneckDetail = last[2]; }
+          }
+        }
+        if (!timingAvg) {
+          const tM = [...logText.matchAll(/listener=([\d.]+)s ready=([\d.]+)s client=([\d.]+)s wait=([\d.]+)s cleanup=([\d.]+)s total=([\d.]+)s/g)];
+          if (tM.length) {
+            const sample = tM.slice(-200);
+            const avg = (idx) => sample.reduce((s, m) => s + parseFloat(m[idx]), 0) / sample.length;
+            timingAvg = {
+              listener: avg(1), ready: avg(2), client: avg(3),
+              wait: avg(4), cleanup: avg(5), total: avg(6)
+            };
+          }
         }
         if (!completedFlows) {
           const ms = (logText.match(/-> \[SUCCESS/g) || []).length;
@@ -7681,14 +7957,36 @@
           + Math.round(perSec * 300).toLocaleString() + '/5min</div>';
       };
 
-      if (totalFlows > 0) set('ipfix-expected-flows', totalFlows.toLocaleString());
+      // Recurring: expected = plan × loops (never leave total stuck at one cycle).
+      if (planFlows > 0 && loopCount > 1) {
+        totalFlows = planFlows * loopCount;
+      } else if (!totalFlows && planFlows) {
+        totalFlows = planFlows;
+      }
+      if (totalFlows > 0) {
+        const expLabel = (loopCount > 1 && planFlows > 0)
+          ? (totalFlows.toLocaleString() + ' (' + planFlows.toLocaleString() + ' × ' + loopCount + ' loops)')
+          : totalFlows.toLocaleString();
+        set('ipfix-expected-flows', expLabel);
+      }
       set('ipfix-completed-flows', completedFlows > 0 ? completedFlows.toLocaleString() : '0');
       set('ipfix-successful-flows', successfulFlows > 0 ? successfulFlows.toLocaleString() : '0');
       set('ipfix-failed-flows',     failedFlows     > 0 ? failedFlows.toLocaleString()     : '0');
       set('ipfix-elapsed', fmtElapsed(elapsedSec));
 
-      // Batches card
-      if (totalBatches > 0) {
+      // Batches / loops card (rate-paced emits synthetic Batch 1/1 per injection cycle)
+      const batchLabel = document.getElementById('ipfix-batches-label');
+      if (batchLabel) {
+        batchLabel.textContent = (ratePaced || loopCount > 1) ? 'Loops Done' : 'Batches Done';
+      }
+      if (ratePaced || loopCount > 1) {
+        const doneN = Math.max(completedBatches, loopsDone);
+        const totalN = ratePaced ? Math.max(1, loopCount) : Math.max(totalBatches, loopCount);
+        set('ipfix-batches-done',
+          doneN.toLocaleString() + ' / ' + totalN.toLocaleString() +
+          (ratePaced ? ' (rate-paced)' : '')
+        );
+      } else if (totalBatches > 0) {
         set('ipfix-batches-done', completedBatches.toLocaleString() + ' / ' + totalBatches.toLocaleString());
       } else if (completedBatches > 0) {
         set('ipfix-batches-done', completedBatches.toLocaleString());
@@ -7697,6 +7995,9 @@
       // Asked vs actual rate
       if (!actualRateSec && elapsedSec > 0 && completedFlows > 0) {
         actualRateSec = completedFlows / elapsedSec;
+      }
+      if (!overallRateSec && elapsedSec > 0 && completedFlows > 0) {
+        overallRateSec = completedFlows / elapsedSec;
       }
       setHtml('ipfix-asked-rate-live', askedRate > 0 ? fmtRate(askedRate) : 'Unlimited');
       setHtml('ipfix-rate', actualRateSec > 0 ? fmtRate(actualRateSec) : '—');
@@ -7707,7 +8008,10 @@
           const pct = Math.round((actualRateSec / askedRate) * 100);
           const behind = actualRateSec < askedRate * 0.5;
           gapEl.style.color = behind ? '#dc2626' : (pct >= 90 ? '#059669' : '#b45309');
-          gapEl.textContent = pct + '% of asked';
+          gapEl.innerHTML = pct + '% of asked' +
+            (behind
+              ? '<div style="font-size:0.72rem;font-weight:500;color:#6b7280;margin-top:0.15rem;">SSH/guest capacity limit</div>'
+              : '');
         } else if (askedRate > 0) {
           gapEl.textContent = 'waiting…';
           gapEl.style.color = '';
@@ -7717,9 +8021,40 @@
         }
       }
 
-      const ratePerMin = actualRateSec > 0 ? actualRateSec * 60 : 0;
+      // Bottleneck / per-flow SSH timing (from [RATE] + TIMING lines)
+      const bnEl = document.getElementById('ipfix-bottleneck');
+      const tmEl = document.getElementById('ipfix-timing-avg');
+      if (bnEl) {
+        if (bottleneck) {
+          const pretty = bottleneck === 'execution_overload'
+            ? 'SSH orchestration (execution_overload)'
+            : bottleneck;
+          bnEl.textContent = pretty;
+          bnEl.title = bottleneckDetail || '';
+        } else if (askedRate > 0 && actualRateSec > 0 && actualRateSec < askedRate * 0.7) {
+          bnEl.textContent = 'SSH/guest flow setup slower than asked rate';
+        } else {
+          bnEl.textContent = '—';
+        }
+      }
+      if (tmEl) {
+        if (timingAvg && timingAvg.total) {
+          tmEl.textContent =
+            'avg/flow: listener ' + Number(timingAvg.listener || 0).toFixed(2) +
+            's · client ' + Number(timingAvg.client || 0).toFixed(2) +
+            's · cleanup ' + Number(timingAvg.cleanup || 0).toFixed(2) +
+            's · total ' + Number(timingAvg.total || 0).toFixed(2) + 's' +
+            ' (socket write itself is tiny at duration=0)';
+        } else {
+          tmEl.textContent = '';
+        }
+      }
+
+      // ETA uses overall completed rate (stable) against remaining expected flows.
+      const etaRate = overallRateSec > 0 ? overallRateSec : actualRateSec;
+      const ratePerMin = etaRate > 0 ? etaRate * 60 : 0;
       const remainingFlows = totalFlows > 0 ? Math.max(0, totalFlows - completedFlows) : 0;
-      set('ipfix-eta', fmtEta(remainingFlows, ratePerMin));
+      set('ipfix-eta', remainingFlows > 0 ? fmtEta(remainingFlows, ratePerMin) : (totalFlows > 0 && completedFlows >= totalFlows ? 'done' : '—'));
 
       // Success rate
       if (completedFlows > 0) {
@@ -7727,16 +8062,18 @@
         set('ipfix-success-rate', sr + '% (' + successfulFlows.toLocaleString() + ' / ' + completedFlows.toLocaleString() + ')');
       }
 
-      // Progress bar
+      // Progress bar — never claim 100% while recurring loops remain
       const progWrap = document.getElementById('ipfix-progress-wrap');
       const progBar  = document.getElementById('ipfix-progress-bar');
       const progLbl  = document.getElementById('ipfix-progress-label');
       if (progWrap && progBar && totalFlows > 0) {
         progWrap.style.display = 'block';
-        const pct = Math.min(100, Math.round((completedFlows / totalFlows) * 100));
-        progBar.style.width = pct + '%';
+        const pct = Math.min(99, Math.round((completedFlows / totalFlows) * 100));
+        const donePct = (completedFlows >= totalFlows) ? 100 : Math.max(0, pct);
+        progBar.style.width = donePct + '%';
         progBar.style.background = failedFlows > 0 ? '#f59e0b' : '#3b82f6';
-        const parts = [pct + '% complete (' + completedFlows.toLocaleString() + ' / ' + totalFlows.toLocaleString() + ' flows)'];
+        const parts = [donePct + '% complete (' + completedFlows.toLocaleString() + ' / ' + totalFlows.toLocaleString() + ' flows)'];
+        if (loopCount > 1) parts.push('loop ' + currentLoop + '/' + loopCount);
         if (actualRateSec > 0) parts.push(actualRateSec.toFixed(2) + '/sec actual');
         if (askedRate > 0) parts.push(askedRate + '/sec asked');
         if (progLbl) progLbl.textContent = parts.join(' · ');
@@ -7852,6 +8189,15 @@
         if (j.error) {
           errBox.style.display = 'block';
           errBox.textContent = 'Error: ' + j.error;
+        }
+        const warnBox = document.getElementById('run-warning');
+        if (warnBox) {
+          if (j.warning) {
+            warnBox.style.display = 'block';
+            warnBox.textContent = j.warning;
+          } else if (!{{ (info.get('warning') or '') | tojson }}) {
+            warnBox.style.display = 'none';
+          }
         }
         // ── SC Pipeline Analyzer: live polling indicator + duration ──────
         if (isScPlAnalyzerJob) {

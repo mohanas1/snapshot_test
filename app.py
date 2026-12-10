@@ -87,6 +87,11 @@ LOG_FILES = {
     'ipfix': OPS_LOG_DIR / "ipfix.log",          # IPFIX traffic testing (live & mock)
 }
 
+# Same rotation policy for every ops log (app.log, diskops.log, …):
+# when app.log hits the limit → app.log.1, app.log.2, app.log.3
+OPS_LOG_MAX_BYTES = 50 * 1024 * 1024  # 50 MiB
+OPS_LOG_BACKUP_COUNT = 3
+
 CG_REPORTS_SCRIPT_PATH = PROJECT_DIR / "cg_random_reports_download.py"
 IPFIX_SCRIPT_PATH = PROJECT_DIR / "ipfix_test.py"
 IPFIX_LIVE_SCRIPT_PATH = PROJECT_DIR / "ipfix_live.py"
@@ -109,8 +114,138 @@ def _run_log_path(run_id: str) -> Path:
     return RUN_LOG_DIR / f"run_{run_id}.log"
 
 
+def _run_log_dir(run_id: str) -> Path:
+    """Directory for multi-part rotated run logs (file_1.log, file_2.log, …)."""
+    return RUN_LOG_DIR / f"run_{run_id}"
+
+
 def _legacy_run_log_path(run_id: str) -> Path:
     return LOG_DIR / f"run_{run_id}.log"
+
+
+# Per-job run log rotation (IPFIX and other long jobs write huge stdout).
+RUN_LOG_PART_MAX_BYTES = 20 * 1024 * 1024  # 20 MiB per file_N.log
+
+
+class RotatingRunLogWriter:
+    """Write run output into ``<log_dir>/file_1.log``, ``file_2.log``, … at size limit."""
+
+    def __init__(self, log_dir: Path, max_bytes: int = RUN_LOG_PART_MAX_BYTES) -> None:
+        self.log_dir = Path(log_dir)
+        self.max_bytes = max(1024 * 1024, int(max_bytes))  # at least 1 MiB
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.part = 1
+        self._bytes = 0
+        self._fh = open(self.current_path(), "w", encoding="utf-8")
+
+    def current_path(self) -> Path:
+        return self.log_dir / f"file_{self.part}.log"
+
+    def parts(self) -> list[Path]:
+        return _list_run_log_parts(self.log_dir)
+
+    def write(self, text: str) -> None:
+        if not text:
+            return
+        raw = text.encode("utf-8", errors="replace")
+        # Rotate before write when current part is full (keep lines intact).
+        if self._bytes > 0 and (self._bytes + len(raw)) > self.max_bytes:
+            self._rotate()
+        self._fh.write(text)
+        self._bytes += len(raw)
+        # If a single write exceeds max, still rotate after so the next write starts fresh.
+        if self._bytes >= self.max_bytes:
+            self._rotate()
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def close(self) -> None:
+        try:
+            self._fh.flush()
+        finally:
+            self._fh.close()
+
+    def _rotate(self) -> None:
+        marker = (
+            f"{dt.datetime.now(dt.timezone.utc).isoformat()} "
+            f"[INFO] Log part file_{self.part}.log reached ~{self.max_bytes} bytes; "
+            f"continuing in file_{self.part + 1}.log\n"
+        )
+        try:
+            self._fh.write(marker)
+            self._fh.flush()
+        except Exception:
+            pass
+        self._fh.close()
+        self.part += 1
+        self._bytes = 0
+        self._fh = open(self.current_path(), "w", encoding="utf-8")
+        self._fh.write(
+            f"{dt.datetime.now(dt.timezone.utc).isoformat()} "
+            f"[INFO] Continuing run log (part {self.part})\n"
+        )
+        self._fh.flush()
+        self._bytes = self.current_path().stat().st_size
+
+    def __enter__(self) -> "RotatingRunLogWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _list_run_log_parts(log_path: Path | str | None) -> list[Path]:
+    """Return ordered log parts for a run (file_1.log …) or a single legacy .log file."""
+    if not log_path:
+        return []
+    p = Path(log_path)
+    candidates: list[Path] = []
+    if p.is_dir():
+        candidates = list(p.glob("file_*.log"))
+    elif p.suffix == ".log" and p.with_suffix("").is_dir():
+        candidates = list(p.with_suffix("").glob("file_*.log"))
+    elif p.is_file():
+        return [p]
+    else:
+        # Directory path that may not exist yet, or missing file.
+        if p.exists() and p.is_dir():
+            candidates = list(p.glob("file_*.log"))
+        return []
+
+    def _part_num(path: Path) -> int:
+        m = re.search(r"file_(\d+)\.log$", path.name)
+        return int(m.group(1)) if m else 0
+
+    return sorted(candidates, key=_part_num)
+
+
+def _read_run_log_text(log_path: Path | str | None, limit: int = 200_000) -> tuple[str, bool]:
+    """Read run log text across rotated parts; return (text, truncated)."""
+    parts = _list_run_log_parts(log_path)
+    if not parts:
+        # Fall back to legacy single file path if provided.
+        p = Path(log_path) if log_path else None
+        if p and p.is_file():
+            parts = [p]
+        else:
+            return "", False
+    chunks: list[str] = []
+    total = 0
+    # Read from newest part backwards until limit.
+    for part in reversed(parts):
+        try:
+            data = part.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        chunks.append(data)
+        total += len(data)
+        if total >= limit:
+            break
+    text = "".join(reversed(chunks))
+    if len(text) <= limit:
+        return text, len(parts) > 1 and total > limit
+    return text[-limit:], True
 
 
 def _fetch_job_log_path(log_job_id: str) -> Path:
@@ -120,35 +255,49 @@ def _fetch_job_log_path(log_job_id: str) -> Path:
 def _power_log_path(run_id: str) -> Path:
     return POWER_LOG_DIR / f"power_{run_id}.log"
 
+def _make_ops_rotating_handler(log_file) -> logging.handlers.RotatingFileHandler:
+    """Rotating handler matching other ops logs: ``name.log`` → ``name.log.1`` … ``.3``."""
+    path = Path(log_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(
+        str(path),
+        maxBytes=OPS_LOG_MAX_BYTES,
+        backupCount=OPS_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter(
+        '%(asctime)s [%(levelname)-8s] [%(name)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    ))
+    # If the live file already exceeds the limit (e.g. app.log grown under an
+    # older non-rotating writer), split immediately on startup.
+    try:
+        if path.is_file() and path.stat().st_size >= OPS_LOG_MAX_BYTES:
+            handler.doRollover()
+    except OSError:
+        pass
+    return handler
+
+
 def setup_operation_logger(name, log_file):
     """Setup a separate logger for a specific operation type."""
     logger = logging.getLogger(name)
     logger.setLevel(logging.DEBUG)
     logger.propagate = False  # Don't propagate to root logger
-    
+
     # Remove any existing handlers
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)
-    
-    # Create file handler with rotation (50MB max, keep 3 backups)
-    file_handler = logging.handlers.RotatingFileHandler(
-        log_file,
-        maxBytes=50 * 1024 * 1024,  # 50MB per operation log
-        backupCount=3
-    )
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(logging.Formatter(
-        '%(asctime)s [%(levelname)-8s] [%(name)s] %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    ))
-    logger.addHandler(file_handler)
-    
+
+    logger.addHandler(_make_ops_rotating_handler(log_file))
+
     # Also add console handler for ERROR and above
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.ERROR)
     console_handler.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
     logger.addHandler(console_handler)
-    
+
     return logger
 
 # Configure root logger (for general Python/library logs)
@@ -163,13 +312,10 @@ RECOVERY_LOGGER = setup_operation_logger('bulk_ui.recovery', LOG_FILES['recovery
 LOGS_FETCH_LOGGER = setup_operation_logger('bulk_ui.logs_fetch', LOG_FILES['logs_fetch'])
 IPFIX_LOGGER = setup_operation_logger('bulk_ui.ipfix', LOG_FILES['ipfix'])
 
-# Configure Flask app logger to use APP_LOGGER handlers
-# Clear existing handlers and add APP_LOGGER's file handler
+# Flask app.logger → same rotating app.log handler as APP_LOGGER (50 MiB × 3).
 app.logger.handlers.clear()
 app.logger.setLevel(logging.DEBUG)
-# Don't set propagate=False, let it propagate to root which we've configured
-app.logger.propagate = True
-# Add the file handler from APP_LOGGER
+app.logger.propagate = False  # avoid duplicate root/console noise; file handler owns app.log
 for handler in APP_LOGGER.handlers:
     if isinstance(handler, logging.handlers.RotatingFileHandler):
         app.logger.addHandler(handler)
@@ -198,6 +344,10 @@ app.logger.info("BULK SNAPSHOTS UI APPLICATION STARTED")
 app.logger.info("Separate Log Files Configured:")
 for log_name, log_path in LOG_FILES.items():
     app.logger.info(f"  - {log_name}: {log_path}")
+app.logger.info(
+    f"Ops log rotation: {OPS_LOG_MAX_BYTES // (1024 * 1024)} MiB per file, "
+    f"keep {OPS_LOG_BACKUP_COUNT} backups (e.g. app.log → app.log.1 … .{OPS_LOG_BACKUP_COUNT})"
+)
 app.logger.info(f"Python Version: {os.sys.version}")
 app.logger.info(f"Working Directory: {PROJECT_DIR}")
 app.logger.info("="*100)
@@ -946,12 +1096,24 @@ def _allocate_run_id_and_path(pc_label: str) -> tuple[str, Path]:
                 rid = f"{rid}_{n}"
             path = _run_log_path(rid)
             legacy = _legacy_run_log_path(rid)
-            if rid not in runs and not path.is_file() and not legacy.is_file():
+            log_dir = _run_log_dir(rid)
+            if (
+                rid not in runs
+                and not path.is_file()
+                and not legacy.is_file()
+                and not log_dir.exists()
+            ):
                 return rid, path
         rid = f"{slug}_{uuid.uuid4().hex}"
         path = _run_log_path(rid)
         legacy = _legacy_run_log_path(rid)
-        if rid not in runs and not path.is_file() and not legacy.is_file():
+        log_dir = _run_log_dir(rid)
+        if (
+            rid not in runs
+            and not path.is_file()
+            and not legacy.is_file()
+            and not log_dir.exists()
+        ):
             return rid, path
     raise RuntimeError("Could not allocate a unique run_id for log file.")
 
@@ -3989,32 +4151,48 @@ def _read_log_text_for_job_api(
         max_bytes = _JOB_API_LOG_MAX_RUNNING
     else:
         max_bytes = _JOB_API_LOG_MAX_COMPLETE
-    if not path.is_file():
+    parts = _list_run_log_parts(path)
+    if not parts and path.is_file():
+        parts = [path]
+    if not parts:
         return "", False
     try:
-        size = path.stat().st_size
-    except OSError:
-        return "(could not read log file)", False
-    try:
-        with open(path, "rb") as f:
-            if size <= max_bytes:
-                raw = f.read()
-                truncated = False
-            else:
-                truncated = True
-                f.seek(max(0, size - max_bytes))
-                raw = f.read()
+        # Read newest parts first until max_bytes.
+        chunks: list[bytes] = []
+        total = 0
+        for part in reversed(parts):
+            try:
+                size = part.stat().st_size
+            except OSError:
+                continue
+            with open(part, "rb") as f:
+                if total + size <= max_bytes:
+                    raw = f.read()
+                else:
+                    need = max(0, max_bytes - total)
+                    f.seek(max(0, size - need))
+                    raw = f.read()
+            chunks.append(raw)
+            total += len(raw)
+            if total >= max_bytes:
+                break
+        raw = b"".join(reversed(chunks))
         text = raw.decode("utf-8", errors="replace")
-        if truncated and raw:
+        truncated = total >= max_bytes
+        if (truncated or len(parts) > 1) and raw:
             nl = text.find("\n")
             if nl != -1:
                 text = text[nl + 1 :]
-            prefix = (
-                "...[live tail while running — use Download for the full log]\n"
-                if running
-                else "...[truncated]\n"
-            )
-            text = prefix + text
+            part_note = f" ({len(parts)} log parts)" if len(parts) > 1 else ""
+            if truncated:
+                prefix = (
+                    f"...[live tail while running{part_note} — use Download for the full log]\n"
+                    if running
+                    else f"...[truncated{part_note}]\n"
+                )
+                text = prefix + text
+            elif len(parts) > 1 and not running:
+                text = f"[combined {len(parts)} log parts]\n" + text
         return text, truncated
     except OSError:
         return "(could not read log file)", False
@@ -4167,6 +4345,7 @@ def api_job(run_id: str):
             "power_progress": info.get("power_progress"),
             "pipeline_progress": info.get("pipeline_progress"),
             "ipfix_live_stats": info.get("ipfix_live_stats") if jk == "ipfix" else None,
+            "warning": info.get("warning") or "",
             "sc_pipeline_logs_url": url_for("api_sc_pipeline_parsed_logs", run_id=run_id) if jk == "sc_pipeline_analyzer" else None,
             "cg_live_logs": [
                 {
@@ -4216,13 +4395,32 @@ def download(run_id: str):
     if not info:
         abort(404)
     path = Path(info["log_path"])
-    if not path.is_file():
+    parts = _list_run_log_parts(path)
+    if not parts and path.is_file():
+        parts = [path]
+    if not parts:
         abort(404)
+    if len(parts) == 1:
+        return send_file(
+            parts[0],
+            as_attachment=True,
+            download_name=f"bulk_snapshots_{run_id}.log",
+            mimetype="text/plain",
+        )
+    # Multi-part rotated logs → zip of file_1.log, file_2.log, …
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for part in parts:
+            zf.write(part, arcname=part.name)
+    buf.seek(0)
     return send_file(
-        path,
+        buf,
         as_attachment=True,
-        download_name=f"bulk_snapshots_{run_id}.log",
-        mimetype="text/plain",
+        download_name=f"bulk_snapshots_{run_id}_logs.zip",
+        mimetype="application/zip",
     )
 
 
@@ -9816,6 +10014,13 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
             summary["source_ports"] = source_spec
         
         if dest_spec:
+            # Port 22 is SSH control plane; live start_server fuser-kills dest ports.
+            live_ports = _ipfix_expand_ports(dest_spec, "Destination port")
+            if 22 in live_ports:
+                raise ValueError(
+                    "Destination port 22 is not allowed for live SSH traffic "
+                    "(listening/fuser-kill on 22 kills sshd). Use e.g. 80,443,5201."
+                )
             if proto == "both":
                 cmd.extend(["--tcp-ports", dest_spec, "--udp-ports", dest_spec])
                 summary["tcp_ports"] = dest_spec
@@ -9833,6 +10038,50 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
             duration = _ipfix_positive_int(payload.get("duration"), "duration", 0, 86400)
         cmd.extend(["--duration", str(duration)])
         summary["duration"] = duration
+
+        # Socket write payload size (bytes on the wire — not guest disk files).
+        payload_mode = str(payload.get("payload_mode") or "random").strip().lower()
+        if payload_mode not in ("random", "fixed"):
+            raise ValueError("payload_mode must be random or fixed")
+        cmd.extend(["--payload-mode", payload_mode])
+        summary["payload_mode"] = payload_mode
+        _PAYLOAD_MAX = 1048576  # 1 MiB per socket write (transferred between VMs)
+
+        def _fmt_payload_bytes(n: int) -> str:
+            if n >= 1024 * 1024 and n % (1024 * 1024) == 0:
+                return f"{n // (1024 * 1024)} MB"
+            if n >= 1024 * 1024:
+                return f"{n / (1024 * 1024):.2f} MB"
+            if n >= 1024 and n % 1024 == 0:
+                return f"{n // 1024} KB"
+            if n >= 1024:
+                return f"{n / 1024:.2f} KB"
+            return f"{n} bytes"
+
+        if payload_mode == "fixed":
+            payload_bytes = _ipfix_positive_int(payload.get("payload"), "payload", 1, _PAYLOAD_MAX)
+            cmd.extend(["--payload", str(payload_bytes)])
+            summary["payload"] = payload_bytes
+            summary["payload_unit"] = str(payload.get("payload_unit") or "B")
+            summary["payload_label"] = f"{_fmt_payload_bytes(payload_bytes)} every write (socket transfer)"
+        else:
+            pmin = _ipfix_positive_int(
+                payload.get("payload_min") if payload.get("payload_min") is not None else 1,
+                "payload_min", 1, _PAYLOAD_MAX,
+            )
+            pmax = _ipfix_positive_int(
+                payload.get("payload_max") if payload.get("payload_max") is not None else 1400,
+                "payload_max", 1, _PAYLOAD_MAX,
+            )
+            if pmin > pmax:
+                raise ValueError("payload_min must be ≤ payload_max")
+            cmd.extend(["--payload-min", str(pmin), "--payload-max", str(pmax)])
+            summary["payload_min"] = pmin
+            summary["payload_max"] = pmax
+            summary["payload_unit"] = str(payload.get("payload_unit") or "B")
+            summary["payload_label"] = (
+                f"random {_fmt_payload_bytes(pmin)}–{_fmt_payload_bytes(pmax)} every write (socket transfer)"
+            )
         
         # Live mode: add SSH credentials
         ssh_user = str(payload.get("ssh_user", "root")).strip()
@@ -9841,6 +10090,7 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
         if ssh_password:
             cmd.extend(["--ssh-password", ssh_password])
         summary["ssh_user"] = ssh_user
+        # tcp_state / status / update_existing are mock-conntrack fields — not used by live.
         
     else:
         # Mock mode arguments
@@ -9861,7 +10111,7 @@ def _build_ipfix_command(payload: dict[str, Any]) -> tuple[list[str], dict[str, 
                 cmd.extend(["--dports", dest_spec])
             summary["dest_ports"] = dest_spec
         else:
-            summary["dest_ports"] = "common (80,443,22,3306,53,123,161)"
+            summary["dest_ports"] = "common (80,443,3306,5201,53,123,161)"
         
         if proto in ("tcp", "both"):
             tcp_state = _ipfix_token(payload.get("tcp_state"), "tcp_state")
@@ -9954,13 +10204,7 @@ def _mask_ipfix_command(cmd: list[str]) -> list[str]:
 
 
 def _read_ipfix_log(path: Path, limit: int = 200_000) -> tuple[str, bool]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "", False
-    if len(text) <= limit:
-        return text, False
-    return text[-limit:], True
+    return _read_run_log_text(path, limit=limit)
 
 
 def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
@@ -9969,7 +10213,10 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
     script_path = IPFIX_LIVE_SCRIPT_PATH if traffic_mode == "live" else IPFIX_SCRIPT_PATH
     if not script_path.is_file():
         raise FileNotFoundError(f"IPFIX script not found: {script_path}")
-    run_id, log_path = _allocate_run_id_and_path("ipfix")
+    run_id, _single_log_path = _allocate_run_id_and_path("ipfix")
+    # IPFIX logs grow huge (TIMING + per-flow lines) — rotate into run_<id>/file_N.log
+    log_dir = _run_log_dir(run_id)
+    log_path = log_dir  # store directory; readers resolve file_*.log parts
     queued_at = dt.datetime.now(dt.timezone.utc).isoformat()
     cancel_ev = threading.Event()
     with runs_lock:
@@ -9999,9 +10246,20 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
             env = dict(os.environ)
             env["PYTHONUNBUFFERED"] = "1"
             shown = " ".join(_mask_ipfix_command(cmd))
-            with open(log_path, "w", encoding="utf-8") as log_fh:
-                log_fh.write(f"{start_ts.isoformat()} [INFO] IPFIX {'live' if traffic_mode == 'live' else 'mock'} traffic job: {shown}\n")
+            with RotatingRunLogWriter(log_dir, max_bytes=RUN_LOG_PART_MAX_BYTES) as log_fh:
+                log_fh.write(
+                    f"{start_ts.isoformat()} [INFO] IPFIX {'live' if traffic_mode == 'live' else 'mock'} "
+                    f"traffic job: {shown}\n"
+                )
+                log_fh.write(
+                    f"{start_ts.isoformat()} [INFO] Log rotation: {RUN_LOG_PART_MAX_BYTES // (1024 * 1024)} MiB "
+                    f"per part under {log_dir}/file_N.log\n"
+                )
                 log_fh.flush()
+                with runs_lock:
+                    if run_id in runs:
+                        runs[run_id]["log_path"] = str(log_dir)
+                        runs[run_id]["log_parts"] = [str(p) for p in log_fh.parts()]
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(script_path.parent),
@@ -10016,16 +10274,36 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                         runs[run_id]["process"] = proc
                 if proc.stdout is not None:
                     # Live stat counters for IPFIX jobs (updated per-line, served via API)
+                    _loop_count = int(summary.get("loop_count") or 1)
                     _ipfix_stats: dict = {
-                        "total_flows": 0, "total_batches": 0,
+                        "plan_flows": 0,          # flows per injection cycle
+                        "total_flows": 0,         # expected across all loops
+                        "total_batches": 0,
                         "completed_batches": 0,
                         "successful_flows": 0, "failed_flows": 0,
                         "completed_flows": 0, "elapsed_sec": 0,
                         "asked_rate_per_sec": float(summary.get("rate") or 0),
                         "actual_rate_per_sec": 0.0,
+                        "rate_paced": bool(float(summary.get("rate") or 0) > 0),
+                        "loop_count": _loop_count,
+                        "loops_done": 0,
+                        "current_loop": 1,
+                        "bottleneck": "",
+                        "bottleneck_detail": "",
+                        "timing_avg": {},
                     }
                     _ipfix_start_ts = time.time()
                     _live_flow_line_re = re.compile(r"^(TCP|UDP)\s+\S+:\S+\s+->\s+\S+:\d+")
+                    _timing_re = re.compile(
+                        r"TIMING \S+ \S+ listener=([\d.]+)s ready=([\d.]+)s client=([\d.]+)s "
+                        r"wait=([\d.]+)s cleanup=([\d.]+)s total=([\d.]+)s"
+                    )
+                    _timing_sums = {
+                        "listener": 0.0, "ready": 0.0, "client": 0.0,
+                        "wait": 0.0, "cleanup": 0.0, "total": 0.0,
+                    }
+                    _timing_n = 0
+                    _last_part = log_fh.part
                     while True:
                         # ── Non-blocking read with cancel polling ────────────
                         # readline() blocks indefinitely if the subprocess has
@@ -10043,8 +10321,20 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                             line = ""
 
                         if line:
-                            log_fh.write(line)
+                            # Stamp wall-clock time if the child did not already.
+                            out_line = line
+                            if not (len(line) > 20 and line[4:5] == "-" and "T" in line[:25]):
+                                out_line = f"{dt.datetime.now(dt.timezone.utc).isoformat()} {line}"
+                                if not out_line.endswith("\n"):
+                                    out_line += "\n"
+                            log_fh.write(out_line)
                             log_fh.flush()
+                            if log_fh.part != _last_part:
+                                _last_part = log_fh.part
+                                with runs_lock:
+                                    if run_id in runs:
+                                        runs[run_id]["log_parts"] = [str(p) for p in log_fh.parts()]
+                                        runs[run_id]["log_path"] = str(log_dir)
                             # Track IPFIX progress in memory for live API response
                             ls = line.strip()
                             # Drop leading ISO timestamp if present (log lines from script are bare;
@@ -10060,31 +10350,92 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                                 _ipfix_stats["failed_flows"] += 1
                                 _ipfix_stats["completed_flows"] += 1
                             elif _live_flow_line_re.match(ls):
-                                # Live mode: each TCP/UDP start line is one flow
+                                # Live mode: each TCP/UDP result line is one flow
                                 if "error=" in ls:
                                     _ipfix_stats["failed_flows"] += 1
                                 else:
                                     _ipfix_stats["successful_flows"] += 1
                                 _ipfix_stats["completed_flows"] += 1
-                            elif ls.endswith("done") and "Batch " in ls:
+                            elif "Batch " in ls and ls.rstrip().endswith("done"):
                                 _ipfix_stats["completed_batches"] += 1
+                            elif ls.startswith("[LOOP ") and "] Done" in ls:
+                                _m = re.search(r"\[LOOP\s+(\d+)/(\d+)\]", ls)
+                                if _m:
+                                    _ipfix_stats["loops_done"] = int(_m.group(1))
+                                    _ipfix_stats["loop_count"] = int(_m.group(2))
+                                    _ipfix_stats["current_loop"] = int(_m.group(1))
+                            elif ls.startswith("[LOOP ") and "Starting injection" in ls:
+                                _m = re.search(r"\[LOOP\s+(\d+)/(\d+)\]", ls)
+                                if _m:
+                                    _ipfix_stats["current_loop"] = int(_m.group(1))
+                                    _ipfix_stats["loop_count"] = int(_m.group(2))
+                            elif ls.startswith("[RECURRING] All ") and "loops completed" in ls:
+                                _ipfix_stats["loops_done"] = int(_ipfix_stats.get("loop_count") or 1)
                             elif "Built " in ls and " flows" in ls:
                                 _m = re.search(r"Built (\d+) flows", ls)
                                 if _m:
-                                    _ipfix_stats["total_flows"] = int(_m.group(1))
+                                    plan = int(_m.group(1))
+                                    _ipfix_stats["plan_flows"] = plan
+                                    _loops = max(1, int(_ipfix_stats.get("loop_count") or 1))
+                                    _ipfix_stats["total_flows"] = plan * _loops
                             elif ls.startswith("Plan:") and " flows" in ls:
                                 _m = re.search(r"Plan:\s+(\d+)\s+flows", ls)
-                                if _m and not _ipfix_stats["total_flows"]:
-                                    _ipfix_stats["total_flows"] = int(_m.group(1))
-                            elif "batches=" in ls:
-                                _m = re.search(r"batches=(\d+)", ls)
+                                if _m and not _ipfix_stats["plan_flows"]:
+                                    plan = int(_m.group(1))
+                                    _ipfix_stats["plan_flows"] = plan
+                                    _loops = max(1, int(_ipfix_stats.get("loop_count") or 1))
+                                    _ipfix_stats["total_flows"] = plan * _loops
+                            elif re.search(r"\bbatches=(\d+)\b", ls) and "Batch " not in ls:
+                                _m = re.search(r"\bbatches=(\d+)\b", ls)
                                 if _m:
-                                    _ipfix_stats["total_batches"] = int(_m.group(1))
+                                    # Rate-paced mode collapses to one synthetic batch per cycle.
+                                    nbat = int(_m.group(1))
+                                    if _ipfix_stats.get("rate_paced"):
+                                        _ipfix_stats["total_batches"] = max(1, int(_ipfix_stats.get("loop_count") or 1))
+                                    else:
+                                        _ipfix_stats["total_batches"] = nbat * max(1, int(_ipfix_stats.get("loop_count") or 1))
+                            # Keep total_flows aligned if loop_count is learned later from [LOOP] lines.
+                            if _ipfix_stats.get("plan_flows") and _ipfix_stats.get("loop_count"):
+                                _ipfix_stats["total_flows"] = (
+                                    int(_ipfix_stats["plan_flows"])
+                                    * max(1, int(_ipfix_stats["loop_count"]))
+                                )
+                            # Prefer instantaneous actual_start from [RATE] lines when present.
+                            if ls.startswith("[RATE] requested=") and "actual_start=" in ls:
+                                _rm = re.search(r"actual_start=([\d.]+)/s", ls)
+                                if _rm:
+                                    try:
+                                        _ipfix_stats["instant_actual_rate_per_sec"] = float(_rm.group(1))
+                                    except ValueError:
+                                        pass
+                            elif ls.startswith("[RATE] bottleneck="):
+                                _bm = re.search(r"bottleneck=(\S+)\s*\((.*)\)\s*$", ls)
+                                if _bm:
+                                    _ipfix_stats["bottleneck"] = _bm.group(1)
+                                    _ipfix_stats["bottleneck_detail"] = _bm.group(2)
+                            else:
+                                _tm = _timing_re.search(ls)
+                                if _tm:
+                                    _timing_n += 1
+                                    for _i, _k in enumerate(
+                                        ("listener", "ready", "client", "wait", "cleanup", "total")
+                                    ):
+                                        _timing_sums[_k] += float(_tm.group(_i + 1))
+                                    if _timing_n and _timing_n % 25 == 0:
+                                        _ipfix_stats["timing_avg"] = {
+                                            k: round(v / _timing_n, 3)
+                                            for k, v in _timing_sums.items()
+                                        }
+                                        _ipfix_stats["timing_samples"] = _timing_n
                             elapsed = max(0.001, time.time() - _ipfix_start_ts)
                             _ipfix_stats["elapsed_sec"] = int(elapsed)
-                            _ipfix_stats["actual_rate_per_sec"] = round(
-                                _ipfix_stats["completed_flows"] / elapsed, 3
+                            # Overall completed/elapsed; prefer recent [RATE] actual_start when available.
+                            overall = round(_ipfix_stats["completed_flows"] / elapsed, 3)
+                            instant = _ipfix_stats.get("instant_actual_rate_per_sec")
+                            _ipfix_stats["actual_rate_per_sec"] = (
+                                round(float(instant), 3) if instant else overall
                             )
+                            _ipfix_stats["overall_rate_per_sec"] = overall
                             with runs_lock:
                                 if run_id in runs:
                                     runs[run_id]["ipfix_live_stats"] = dict(_ipfix_stats)
@@ -10163,10 +10514,30 @@ def _enqueue_ipfix_run(cmd: list[str], summary: dict[str, Any]) -> str:
                             row["error"] = "Cancelled by user."
                         elif exit_code == 0:
                             row["status"] = "complete"
+                            live = row.get("ipfix_live_stats") or {}
+                            failed_n = int(live.get("failed_flows") or 0)
+                            if failed_n > 0 and not row.get("error"):
+                                # Informational only — job still complete.
+                                row["warning"] = (
+                                    f"{failed_n} flow(s) failed on VMs; job finished successfully."
+                                )
                         else:
-                            row["status"] = "error"
-                            if not row.get("error"):
-                                row["error"] = f"IPFIX script exited with code {exit_code}"
+                            # Prefer complete-with-warning if the run clearly made progress
+                            # (legacy scripts used to exit 1 on any flow failure).
+                            live = row.get("ipfix_live_stats") or {}
+                            completed_n = int(live.get("completed_flows") or 0)
+                            if completed_n > 0:
+                                row["status"] = "complete"
+                                failed_n = int(live.get("failed_flows") or 0)
+                                row["warning"] = (
+                                    f"Script exited {exit_code} after {completed_n} flows "
+                                    f"({failed_n} failed). Treating as complete."
+                                )
+                                row["error"] = ""
+                            else:
+                                row["status"] = "error"
+                                if not row.get("error"):
+                                    row["error"] = f"IPFIX script exited with code {exit_code}"
                     row["finished_at"] = finished_at
                     row["timing"] = {"duration_sec": float(duration_sec)}
                     row.pop("process", None)
@@ -10347,6 +10718,7 @@ def api_ipfix_status(run_id: str):
             "run_id": run_id,
             "status": info.get("status") or "",
             "error": info.get("error") or "",
+            "warning": info.get("warning") or "",
             "log": text,
             "log_truncated": truncated,
             "summary": info.get("summary"),

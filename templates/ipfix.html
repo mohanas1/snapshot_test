@@ -465,10 +465,11 @@
           <p class="help" style="margin-bottom: 0.75rem;">
             Specify a target throughput and see which pipeline configurations can achieve it.
             Checking a row instantly syncs all dropdowns on this page.
-            <strong>Live mode</strong> is SSH-bound: measured ~<strong>5/sec</strong> with
-            <code>randomized_mesh</code>@50 threads / duration=0, and ~0.3/sec with
-            <code>fan_out</code>+1:1. Asking 17+/sec in live will show a large rate gap.
-            Use <strong>Mock</strong> for tens–hundreds of flows/sec.
+            <strong>Live mode</strong> is SSH-bound (~10–13s setup per flow). Measured ceiling
+            ~<strong>40–50/sec</strong> even with <code>randomized_mesh</code> / high threads
+            on ~1000 VMs — <strong>2500/sec is not achievable in live</strong>.
+            Rates above the live ceiling are hidden/disabled here. Use <strong>Mock</strong>
+            for hundreds–thousands of flows/sec.
           </p>
 
           <!-- ── Selectors row ──────────────────────────────────────────── -->
@@ -476,14 +477,18 @@
             <div>
               <label for="irc-count-preset">Count</label>
               <select id="irc-count-preset">
-                <option value="67">67</option>
-                <option value="100">100</option>
-                <option value="250">250</option>
-                <option value="500">500</option>
-                <option value="1000">1,000</option>
-                <option value="2500">2,500</option>
-                <option value="4000">4,000</option>
-                <option value="10000">10,000</option>
+                <option value="5" data-live-ok="1">5</option>
+                <option value="10" data-live-ok="1">10</option>
+                <option value="25" data-live-ok="1">25</option>
+                <option value="50" data-live-ok="1">50</option>
+                <option value="67" data-live-ok="0">67</option>
+                <option value="100" data-live-ok="0">100</option>
+                <option value="250" data-live-ok="0">250</option>
+                <option value="500" data-live-ok="0">500</option>
+                <option value="1000" data-live-ok="0">1,000</option>
+                <option value="2500" data-live-ok="0">2,500</option>
+                <option value="4000" data-live-ok="0">4,000</option>
+                <option value="10000" data-live-ok="0">10,000</option>
                 <option value="custom">Custom…</option>
               </select>
             </div>
@@ -652,6 +657,50 @@
               <input id="flow-duration" type="number" min="0" max="3600" value="0" />
               <div class="help">How long each TCP/UDP connection stays active sending data. <code>0</code> = one write then close. TCP writes continuously while open; UDP sends one datagram every 10ms.</div>
             </div>
+            <div id="payload-group" style="grid-column: 1 / -1;">
+              <label for="payload-mode">Socket payload (per write, transferred between VMs)</label>
+              <div style="display:flex; flex-wrap:wrap; gap:0.6rem; align-items:end;">
+                <div>
+                  <select id="payload-mode" style="min-width:8rem;">
+                    <option value="random" selected>Random range</option>
+                    <option value="fixed">Fixed size</option>
+                  </select>
+                </div>
+                <div id="payload-fixed-wrap" hidden>
+                  <label for="payload-fixed" style="font-size:0.78rem;color:#6b7280;">Size</label>
+                  <div style="display:flex; gap:0.35rem; align-items:center;">
+                    <input id="payload-fixed" type="number" min="0.001" step="any" value="1400" style="width:7rem;" />
+                    <select id="payload-fixed-unit" style="min-width:5.5rem;" title="Unit">
+                      <option value="B" selected>Bytes</option>
+                      <option value="KB">KB</option>
+                      <option value="MB">MB</option>
+                      <option value="GB">GB</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="payload-random-wrap" style="display:flex; gap:0.45rem; align-items:end;">
+                  <div>
+                    <label for="payload-min" style="font-size:0.78rem;color:#6b7280;">Min</label>
+                    <input id="payload-min" type="number" min="0.001" step="any" value="1" style="width:6rem;" />
+                  </div>
+                  <div>
+                    <label for="payload-max" style="font-size:0.78rem;color:#6b7280;">Max</label>
+                    <input id="payload-max" type="number" min="0.001" step="any" value="1400" style="width:6rem;" />
+                  </div>
+                  <div>
+                    <label for="payload-unit" style="font-size:0.78rem;color:#6b7280;">Unit</label>
+                    <select id="payload-unit" style="min-width:5.5rem;" title="Unit for min/max">
+                      <option value="B" selected>Bytes</option>
+                      <option value="KB">KB</option>
+                      <option value="MB">MB</option>
+                      <option value="GB">GB</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="help">Payload is <strong>transferred between VMs</strong> on the TCP/UDP socket each write — it is <strong>not</strong> written to the guest disk. Max <strong>1 MiB</strong> per write (use KB/MB/GB as convenience units). Worker scripts may still be deployed under <code>/tmp/ipfix_live_workers</code>.</div>
+              <div id="payload-bytes-hint" class="help" style="margin-top:0.25rem;color:#6b7280;"></div>
+            </div>
             <div id="keepalive-interval-group" style="grid-column: 1 / -1;" hidden>
               <label for="keepalive-interval">Keep-Alive Interval (seconds)</label>
               <input id="keepalive-interval" type="number" min="10" max="3600" value="60" />
@@ -749,12 +798,16 @@
               <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.3rem;">
                 <select id="inject-rate-preset" style="max-width:280px;">
                   <option value="0" selected>Unlimited (max throughput)</option>
-                  <option value="50">50 / sec — safe conservative</option>
-                  <option value="100">100 / sec</option>
-                  <option value="250">250 / sec</option>
-                  <option value="500">500 / sec</option>
-                  <option value="1000">1,000 / sec</option>
-                  <option value="5000">5,000 / sec (high load)</option>
+                  <option value="5" data-live-ok="1">5 / sec</option>
+                  <option value="10" data-live-ok="1">10 / sec</option>
+                  <option value="25" data-live-ok="1">25 / sec</option>
+                  <option value="50" data-live-ok="1">50 / sec — live ceiling</option>
+                  <option value="100" data-live-ok="0">100 / sec</option>
+                  <option value="250" data-live-ok="0">250 / sec</option>
+                  <option value="500" data-live-ok="0">500 / sec</option>
+                  <option value="1000" data-live-ok="0">1,000 / sec</option>
+                  <option value="2500" data-live-ok="0">2,500 / sec</option>
+                  <option value="5000" data-live-ok="0">5,000 / sec</option>
                   <option value="custom">Custom…</option>
                 </select>
                 <input id="inject-rate-custom" type="number" min="1" max="100000"
@@ -1030,29 +1083,16 @@
     // ─── Injection-rate constants ─────────────────────────────────────────────
     // Mock: conntrack inject via batched SSH ≈ linear with threads.
     const MOCK_TPT = 50;   // flows per second per thread (mock)
-    // Live calibration (Dec 2026 runs, duration=0):
-    //   fan_out+1:1 → ~0.3–0.4/sec (1-wide batches)
-    //   randomized_mesh @50 threads, 557 VMs → ~5/sec sustained (17 asked was unreachable)
-    // Bottlenecks: per-batch SSH to new VMs, dest_port_lock, CLIENT_LOCKS, sleep(1) server ready,
-    // wait_pid 1s poll. Rate ≈ (threads * packing) / LIVE_SEC_PER_FLOW.
-    const LIVE_SEC_PER_FLOW = 10; // calibrated so mesh@50 ≈ 5/sec, not the old optimistic 2.5s
-    const LIVE_TPT = 1 / LIVE_SEC_PER_FLOW; // ~0.1/sec if only 1 concurrent flow
-    const LIVE_PACKING = {
-      sequential: 0.02,          // always 1-wide
-      same_vm: 0.25,
-      unique_vms: 0.35,
-      fan_out: 0.04,             // unique-dst → often 1-wide with 1:1
-      fan_in: 0.1,
-      spread: 0.5,               // VM reuse + SSH locks cut effective concurrency
-      first_to_all: 0.15,
-      all_to_first: 0.15,
-      randomized_mesh: 0.5,      // 50 * 0.5 / 10 ≈ 2.5–5/sec class
-      client_server_pair: 0.4,
-      port_scan_burst: 0.3,
-      nn: 0.5,
-    };
-    // Hard ceiling: live has not sustained above this in practice without code changes
-    const LIVE_HARD_CEILING = 8;
+    // Live calibration (Dec 2026, duration=0, SSH-per-flow):
+    //   unique_vms @5000 threads / ~1194 VMs / ask 2500 → ~40/sec actual
+    //   randomized_mesh @500 threads / ~1050 VMs / ask 67 → ~8–37/sec actual
+    // Bottleneck is SSH listener+client+cleanup (~10–13s/flow), not the socket write.
+    // Rate ≈ min(threads, mode_concurrency_cap(vms)) / LIVE_SEC_PER_FLOW.
+    const LIVE_SEC_PER_FLOW = 12;
+    const LIVE_TPT = 1 / LIVE_SEC_PER_FLOW;
+    const LIVE_PER_VM = 4; // matches scheduler --per-vm-concurrency default
+    // Hard ceiling from measured runs — do not recommend above this in Live.
+    const LIVE_HARD_CEILING = 50;
     // ─────────────────────────────────────────────────────────────────────────
 
     const MODES = {
@@ -1180,10 +1220,10 @@
 
     /** Compute dest-port label for a config entry (for display). */
     function ircDestLabel(cfg) {
-      if (cfg.destMode === "common") {
-        if (cfg.proto === "tcp")  return "TCP 80,443,22,3306";
+        if (cfg.destMode === "common") {
+        if (cfg.proto === "tcp")  return "TCP 80,443,3306,5201";
         if (cfg.proto === "udp")  return "UDP 53,123,161";
-        return "TCP 80,443,22,3306 + UDP 53,123,161";
+        return "TCP 80,443,3306,5201 + UDP 53,123,161";
       }
       if (cfg.destMode === "single") return ":" + cfg.destPort;
       if (cfg.destMode === "range")  return cfg.destFrom + "–" + cfg.destTo;
@@ -1277,25 +1317,140 @@
              "<span class='irc-cpu-detail'>" + esc(cpu.detail) + "</span>";
     }
 
+    /** Selected VM IP count (for concurrency caps). */
+    function selectedVmCount() {
+      try {
+        if (typeof selectedIps === "function") return Math.max(0, selectedIps().length);
+      } catch (e) {}
+      return 0;
+    }
+
+    /**
+     * Max concurrent in-flight flows for a live parallel mode given VM inventory.
+     * Each flow needs src+dst; hub modes are limited by per-VM concurrency.
+     */
+    function liveMaxConcurrent(pMode, threads, vmCount) {
+      const thr = Math.max(1, threads || 1);
+      const vms = Math.max(2, vmCount || 2);
+      if (pMode === "sequential") return 1;
+      if (pMode === "unique_vms") return Math.min(thr, Math.floor(vms / 2));
+      if (pMode === "same_vm") return Math.min(thr, 8);
+      if (pMode === "fan_out" || pMode === "fan_in" ||
+          pMode === "first_to_all" || pMode === "all_to_first" ||
+          pMode === "port_scan_burst") {
+        // Hub VM can only carry LIVE_PER_VM concurrent flows
+        return Math.min(thr, LIVE_PER_VM);
+      }
+      // randomized_mesh / spread / nn / client_server_pair — VM reuse allowed
+      return Math.min(thr, Math.floor((vms * LIVE_PER_VM) / 2));
+    }
+
     /**
      * Estimated sustainable flow-start rate for a parallel mode + thread count.
-     * Live uses packing × threads / SSH-seconds; mock uses threads × MOCK_TPT.
+     * Live: concurrency_cap(vms, mode) / SSH-seconds, hard-capped at measured ceiling.
+     * Mock: threads × MOCK_TPT.
      */
-    function estimateAchievableRate(pMode, threads) {
+    function estimateAchievableRate(pMode, threads, vmCountOpt) {
       const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
       const thr = Math.max(1, threads || 1);
       if (!isLive) {
         const t = pMode === "sequential" ? 1 : thr;
         return t * MOCK_TPT;
       }
-      if (pMode === "sequential") return Math.min(LIVE_HARD_CEILING, 1 / LIVE_SEC_PER_FLOW);
-      const packing = LIVE_PACKING[pMode] != null ? LIVE_PACKING[pMode] : 0.35;
-      const concurrent = Math.max(1, Math.min(thr, Math.round(thr * packing)));
-      // Hub modes under typical 1:1 rarely exceed a handful of concurrent flows
-      const capped = (pMode === "fan_out" || pMode === "fan_in")
-        ? Math.min(concurrent, 3)
-        : concurrent;
-      return Math.min(LIVE_HARD_CEILING, capped / LIVE_SEC_PER_FLOW);
+      const vms = (vmCountOpt != null && vmCountOpt > 0) ? vmCountOpt : Math.max(2, selectedVmCount() || 100);
+      const concurrent = liveMaxConcurrent(pMode, thr, vms);
+      return Math.min(LIVE_HARD_CEILING, concurrent / LIVE_SEC_PER_FLOW);
+    }
+
+    /** Best live rate across modes for current VM selection (recommendation ceiling). */
+    function liveRecommendCeiling() {
+      const vms = Math.max(2, selectedVmCount() || 100);
+      const modes = Object.keys(MODES);
+      let best = 0;
+      modes.forEach(function (m) {
+        const r = estimateAchievableRate(m, m === "sequential" ? 1 : 5000, vms);
+        if (r > best) best = r;
+      });
+      return Math.min(LIVE_HARD_CEILING, best);
+    }
+
+    /**
+     * Hide/disable rate presets that live mode cannot reach.
+     * Mock keeps all options. Called from refreshForm / traffic-mode changes.
+     */
+    function syncLiveRateOptions() {
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      const ceiling = isLive ? liveRecommendCeiling() : 1e9;
+
+      function filterSelect(selId, unitSuffix) {
+        const sel = document.getElementById(selId);
+        if (!sel) return;
+        let changed = false;
+        Array.from(sel.options).forEach(function (opt) {
+          if (opt.value === "custom" || opt.value === "0" || opt.value === "") {
+            opt.disabled = false;
+            opt.hidden = false;
+            return;
+          }
+          const n = parseFloat(opt.value);
+          if (!Number.isFinite(n)) return;
+          // IRC period can be non-1; for irc-count we only gate when period=1 (handled in ircRefresh).
+          const over = isLive && n > ceiling + 0.01;
+          const markedLiveOk = opt.getAttribute("data-live-ok");
+          const disable = over || (isLive && markedLiveOk === "0" && n > ceiling);
+          opt.disabled = !!disable;
+          opt.hidden = !!(isLive && disable);
+          if (disable && sel.value === opt.value) changed = true;
+          if (disable) {
+            opt.title = "Live SSH ceiling ~" + ceiling.toFixed(0) + "/sec — use Mock for " + n + (unitSuffix || "/sec");
+          } else {
+            opt.title = "";
+          }
+        });
+        if (changed) {
+          // Pick highest feasible numeric option, else unlimited/0/first live-ok
+          let best = null;
+          Array.from(sel.options).forEach(function (opt) {
+            if (opt.disabled || opt.hidden || opt.value === "custom") return;
+            const n = parseFloat(opt.value);
+            if (!Number.isFinite(n)) {
+              if (best == null && (opt.value === "0" || opt.value === "")) best = opt;
+              return;
+            }
+            if (n <= ceiling && (best == null || n > parseFloat(best.value || 0))) best = opt;
+          });
+          if (best) sel.value = best.value;
+          else sel.value = (sel.querySelector('option[value="0"]') || sel.options[0]).value;
+        }
+      }
+
+      filterSelect("inject-rate-preset", "/sec");
+      // IRC count presets: only gate when "per second" is selected
+      const period = parseInt((document.getElementById("irc-period") || {}).value || "1", 10) || 1;
+      const ircSel = document.getElementById("irc-count-preset");
+      if (ircSel) {
+        Array.from(ircSel.options).forEach(function (opt) {
+          if (opt.value === "custom" || opt.value === "") {
+            opt.disabled = false; opt.hidden = false; return;
+          }
+          const n = parseFloat(opt.value);
+          // Convert preset count to per-sec for comparison when period != 1
+          const perSec = n / period;
+          const over = isLive && perSec > ceiling + 0.01;
+          opt.disabled = !!over;
+          opt.hidden = !!(isLive && over);
+          opt.title = over
+            ? ("Live cannot sustain ~" + perSec.toFixed(0) + "/sec (ceiling ~" + ceiling.toFixed(0) + "). Use Mock.")
+            : "";
+        });
+        const cur = ircSel.options[ircSel.selectedIndex];
+        if (cur && (cur.disabled || cur.hidden)) {
+          const ok = Array.from(ircSel.options).find(function (o) {
+            return !o.disabled && !o.hidden && o.value !== "custom";
+          });
+          if (ok) ircSel.value = ok.value;
+        }
+      }
     }
 
     /**
@@ -1341,9 +1496,10 @@
           achievable = estimateAchievableRate(cfg.pMode, threads);
         }
 
-        // Live: mark clearly when target is above realistic live ceiling (~20/sec packed)
-        if (isLive && targetPerSec > 20 && tier !== "no") {
-          // Keep score but feasibility will usually already be "no" with new model
+        // Live: never recommend configs that cannot hit the asked rate.
+        if (isLive && targetPerSec > liveRecommendCeiling() + 0.01) {
+          tier = "no";
+          achievable = estimateAchievableRate(cfg.pMode, threads);
         }
 
         return Object.assign({}, cfg, {
@@ -1374,22 +1530,35 @@
       }
       wrap.style.display = "";
 
-      const visCount = suggestions.filter(function (s) { return s._tier !== "no"; }).length;
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      const ceiling = liveRecommendCeiling();
+      const feasible = suggestions.filter(function (s) { return s._tier !== "no"; });
+      const visCount = feasible.length;
+
+      if (isLive && targetPerSec > ceiling + 0.01) {
+        title.textContent = "0 configurations can achieve " + fmtN(targetPerSec) +
+          " flows/sec in Live (SSH ceiling ~" + ceiling.toFixed(0) + "/sec) — switch to Mock";
+        tbody.innerHTML = "";
+        empty.style.display = "";
+        empty.textContent = "Live mode cannot reach " + fmtN(targetPerSec) +
+          "/sec with any parallel mode (measured ceiling ~" + ceiling.toFixed(0) +
+          "/sec). Use Mock traffic mode, or pick ≤ " + Math.floor(ceiling) + " /sec.";
+        tbody.style.display = "none";
+        return;
+      }
+
       title.textContent = visCount + " configuration" + (visCount !== 1 ? "s" : "") +
                           " can achieve " + fmtN(targetPerSec) + " flows/sec";
 
       tbody.innerHTML = "";
       var shown = 0;
-      suggestions.forEach(function (s) {
+      // Only recommend reachable configs — do not list infeasible rows as options.
+      feasible.forEach(function (s) {
         shown++;
-        const rowClass = s._tier === "ok" ? "irc-row-feasible"
-                       : s._tier === "marginal" ? "irc-row-marginal"
-                       : "irc-row-infeasible";
+        const rowClass = s._tier === "ok" ? "irc-row-feasible" : "irc-row-marginal";
         const badge = s._tier === "ok"
           ? "<span class='irc-badge-ok'>✓ Feasible</span>"
-          : s._tier === "marginal"
-          ? "<span class='irc-badge-warn'>⚡ +" + (s._minThreads - s._defThreads) + " threads</span>"
-          : "<span class='irc-badge-no'>✗ Max ~" + s._achievable + "/sec</span>";
+          : "<span class='irc-badge-warn'>⚡ +" + (s._minThreads - s._defThreads) + " threads</span>";
 
         const checked = s.id === _ircSelectedId ? "checked" : "";
         const selClass = s.id === _ircSelectedId ? " irc-row-selected" : "";
@@ -1418,6 +1587,10 @@
       });
 
       empty.style.display = shown === 0 ? "" : "none";
+      if (shown === 0) {
+        empty.textContent = "No Live configuration reaches " + fmtN(targetPerSec) +
+          "/sec (ceiling ~" + ceiling.toFixed(0) + "). Lower the target or use Mock.";
+      }
       tbody.style.display = shown === 0 ? "none" : "";
     }
 
@@ -1478,8 +1651,17 @@
       const perSec     = ircGetTargetPerSec();
       const presetEl   = document.getElementById("inject-rate-preset");
       const rounded    = Math.round(perSec);           // always integer
-      const knownOpts  = ["50","100","250","500","1000","5000"];
-      if (perSec > 0 && !knownOpts.includes(String(rounded))) {
+      const knownOpts  = ["5","10","25","50","100","250","500","1000","2500","5000"];
+      const isLiveSync = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      const liveCeil = liveRecommendCeiling();
+      if (isLiveSync && perSec > liveCeil + 0.01) {
+        // Do not sync an unreachable asked rate into the form.
+        presetEl.value = String(Math.floor(liveCeil) <= 50 ? 50 : Math.floor(liveCeil));
+        if (!Array.from(presetEl.options).some(function (o) { return o.value === presetEl.value && !o.disabled; })) {
+          presetEl.value = "custom";
+          document.getElementById("inject-rate-custom").value = String(Math.floor(liveCeil));
+        }
+      } else if (perSec > 0 && !knownOpts.includes(String(rounded))) {
         presetEl.value = "custom";
         document.getElementById("inject-rate-custom").value = rounded;
       } else if (perSec > 0) {
@@ -1769,6 +1951,23 @@
       // Port range validation
       if (portRangeError("source") || portRangeError("dest"))
         return "Fix port errors before starting (all ports must be 1–65535).";
+      // Live: refuse asked rates above measured SSH ceiling (no false recommendations).
+      const isLive = document.querySelector('input[name="traffic-mode"]:checked').value === "live";
+      if (isLive) {
+        const asked = getTargetRate();
+        if (asked > 0) {
+          const ceiling = estimateAchievableRate(currentMode, parseInt(document.getElementById("thread-count").value) || 1);
+          const hard = liveRecommendCeiling();
+          if (asked > hard + 0.01) {
+            return "Asked rate " + asked + "/sec exceeds Live SSH ceiling ~" +
+              hard.toFixed(0) + "/sec. Lower the rate or switch to Mock.";
+          }
+          if (asked > ceiling + 0.01) {
+            return "Asked rate " + asked + "/sec exceeds ~" + ceiling.toFixed(1) +
+              "/sec for " + currentMode + " with current threads/VMs. Lower rate, raise threads, or pick randomized_mesh/spread.";
+          }
+        }
+      }
       return "";
     }
 
@@ -2007,7 +2206,8 @@
 
     // ── Flow Projection ──────────────────────────────────────────────────────
     // Common TCP and UDP ports used when dest-mode = "common"
-    const COMMON_TCP_PORTS = [80, 443, 22, 3306];
+    // Never include 22: SSH-backed live mode fuser-kills the dest port and would kill sshd.
+    const COMMON_TCP_PORTS = [80, 443, 3306, 5201];
     const COMMON_UDP_PORTS = [53, 123, 161];
 
     /** Parse a port spec string ("80", "80-90", "80,443,8080-8082") → count */
@@ -2093,9 +2293,9 @@
       const mode = document.getElementById("dest-mode").value;
       const proto = document.getElementById("proto").value;
       if (mode === "common") {
-        if (proto === "tcp")  return "TCP 80,443,22,3306";
+        if (proto === "tcp")  return "TCP 80,443,3306,5201";
         if (proto === "udp")  return "UDP 53,123,161";
-        return "TCP 80,443,22,3306 + UDP 53,123,161";
+        return "TCP 80,443,3306,5201 + UDP 53,123,161";
       }
       if (mode === "single") return "port " + (document.getElementById("dest-port").value || "?");
       if (mode === "range")  return "range " + (document.getElementById("dest-from").value || "?") + "–" + (document.getElementById("dest-to").value || "?");
@@ -2142,7 +2342,7 @@
           opt.title    = "";
           return;
         }
-        const maxThread = opt.value === "sequential" ? 1 : (isLive ? 200 : 10000);
+        const maxThread = opt.value === "sequential" ? 1 : (isLive ? 5000 : 10000);
         const maxRate   = estimateAchievableRate(opt.value, maxThread);
         const feasible  = maxRate >= targetRate;
         opt.disabled    = !feasible;
@@ -2178,7 +2378,7 @@
       const modeLabel  = isLive ? "live" : "mock";
       let minNeeded = effThreads;
       if (achievable < targetRate && currentMode !== "sequential") {
-        for (var t = effThreads; t <= (isLive ? 200 : 10000); t++) {
+        for (var t = effThreads; t <= (isLive ? 5000 : 10000); t++) {
           minNeeded = t;
           if (estimateAchievableRate(currentMode, t) >= targetRate) break;
         }
@@ -2193,6 +2393,7 @@
           "</span>";
       } else {
         const canReach = estimateAchievableRate(currentMode, minNeeded) >= targetRate;
+        const hardCeil = isLive ? liveRecommendCeiling() : estimateAchievableRate(currentMode, 10000);
         helpEl.innerHTML =
           "<span class='rate-warn-txt'>" +
           fmtN(effThreads) + " thread" + (effThreads !== 1 ? "s" : "") +
@@ -2200,7 +2401,8 @@
           (canReach
             ? " — need at least " + fmtN(minNeeded) + " threads in " + modeLabel + " mode to reach " + fmtN(targetRate) + "/sec"
             : " — " + currentMode + " cannot reach " + fmtN(targetRate) + "/sec in " + modeLabel +
-              " (est. ceiling ~" + estimateAchievableRate(currentMode, isLive ? 200 : 10000).toFixed(1) + "/sec). Use Mock or a denser mode.") +
+              " (est. ceiling ~" + hardCeil.toFixed(1) + "/sec). " +
+              (isLive ? "Use Mock for high rates, or pick ≤ " + Math.floor(hardCeil) + "/sec." : "Pick a denser mode.") ) +
           "</span>";
       }
     }
@@ -2460,17 +2662,92 @@
     }
     // ── End Flow Projection ───────────────────────────────────────────────────
 
+    // Socket payload units → bytes (max 1 MiB per write to keep guest buffers safe).
+    const PAYLOAD_MAX_BYTES = 1048576;
+    const PAYLOAD_UNIT_MULT = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 };
+
+    function payloadUnitToBytes(value, unit) {
+      const n = Number(value);
+      const mult = PAYLOAD_UNIT_MULT[unit] || 1;
+      if (!Number.isFinite(n) || n <= 0) throw new Error("Payload size must be > 0");
+      const bytes = Math.round(n * mult);
+      if (bytes < 1) throw new Error("Payload resolves to less than 1 byte");
+      if (bytes > PAYLOAD_MAX_BYTES) {
+        throw new Error(
+          "Payload max is 1 MiB per write (" +
+          (unit === "B" ? "1048576 Bytes" : unit === "KB" ? "1024 KB" : unit === "MB" ? "1 MB" : "≈0.001 GB") +
+          "); got " + bytes.toLocaleString() + " bytes"
+        );
+      }
+      return bytes;
+    }
+
+    function formatPayloadBytes(bytes) {
+      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(bytes % (1024 * 1024) === 0 ? 0 : 2) + " MB (" + bytes.toLocaleString() + " B)";
+      if (bytes >= 1024) return (bytes / 1024).toFixed(bytes % 1024 === 0 ? 0 : 2) + " KB (" + bytes.toLocaleString() + " B)";
+      return bytes.toLocaleString() + " B";
+    }
+
+    function resolvePayloadBytes() {
+      const pMode = document.getElementById("payload-mode").value;
+      if (pMode === "fixed") {
+        const unit = document.getElementById("payload-fixed-unit").value;
+        const fixed = payloadUnitToBytes(document.getElementById("payload-fixed").value || "1400", unit);
+        return { fixed: fixed, min: fixed, max: fixed };
+      }
+      const unit = document.getElementById("payload-unit").value;
+      const min = payloadUnitToBytes(document.getElementById("payload-min").value || "1", unit);
+      const max = payloadUnitToBytes(document.getElementById("payload-max").value || "1400", unit);
+      if (min > max) throw new Error("Payload min must be ≤ max");
+      return { fixed: max, min: min, max: max };
+    }
+
+    function updatePayloadBytesHint() {
+      const hint = document.getElementById("payload-bytes-hint");
+      if (!hint) return;
+      const trafficMode = document.querySelector('input[name="traffic-mode"]:checked')?.value;
+      if (trafficMode !== "live") {
+        hint.textContent = "";
+        return;
+      }
+      try {
+        const sizes = resolvePayloadBytes();
+        const pMode = document.getElementById("payload-mode").value;
+        hint.textContent = pMode === "fixed"
+          ? ("→ " + formatPayloadBytes(sizes.fixed) + " transferred per write")
+          : ("→ " + formatPayloadBytes(sizes.min) + " … " + formatPayloadBytes(sizes.max) + " transferred per write");
+        hint.style.color = "#6b7280";
+      } catch (e) {
+        hint.textContent = String(e.message || e);
+        hint.style.color = "#b91c1c";
+      }
+    }
+
     function showRelatedFields() {
       const trafficMode = document.querySelector('input[name="traffic-mode"]:checked').value;
+      const proto = document.getElementById("proto").value;
       
-      document.getElementById("tcp-state-group").hidden = proto === "udp";
+      // tcp_state / status are mock-conntrack only
+      document.getElementById("tcp-state-group").hidden = trafficMode === "live" || proto === "udp";
+      const statusInput = document.getElementById("status");
+      if (statusInput && statusInput.parentElement) {
+        statusInput.parentElement.hidden = trafficMode === "live";
+      }
       showPortInputs("source");
       showPortInputs("dest");
       
       // Show/hide persistence mode fields
       const persistenceMode = document.getElementById("persistence-mode").value;
-      // Flow duration applies to every live persistence mode (oneshot, recurring, keepalive, duration)
+      // Flow duration + payload apply to every live persistence mode
       document.getElementById("flow-duration-group").hidden = trafficMode !== "live";
+      const payloadGroup = document.getElementById("payload-group");
+      if (payloadGroup) payloadGroup.hidden = trafficMode !== "live";
+      const pMode = document.getElementById("payload-mode")?.value || "random";
+      const fixedWrap = document.getElementById("payload-fixed-wrap");
+      const randWrap = document.getElementById("payload-random-wrap");
+      if (fixedWrap) fixedWrap.hidden = pMode !== "fixed";
+      if (randWrap) randWrap.style.display = pMode === "fixed" ? "none" : "flex";
+      updatePayloadBytesHint();
       document.getElementById("keepalive-interval-group").hidden = !(persistenceMode === "keepalive" || persistenceMode === "duration");
       document.getElementById("duration-limit-group").hidden = persistenceMode !== "duration";
       document.getElementById("loop-count-group").hidden    = persistenceMode !== "recurring";
@@ -2488,7 +2765,8 @@
       };
       const common = proto === "udp"
         ? "UDP 53, 123, 161."
-        : (proto === "tcp" ? "TCP 80, 443, 22, 3306." : "TCP 80, 443, 22, 3306 and UDP 53, 123, 161.");
+        : (proto === "tcp" ? "TCP 80, 443, 3306, 5201 (not 22 — SSH control plane)."
+          : "TCP 80, 443, 3306, 5201 and UDP 53, 123, 161 (TCP/22 refused for SSH live).");
       const destHelp = {
         common: "Uses the common ports for the selected protocol: " + common,
         single: "Every selected protocol uses this destination port.",
@@ -2546,9 +2824,24 @@
         const durRaw = document.getElementById("flow-duration").value;
         const durNum = durRaw === "" || durRaw == null ? 30 : Number(durRaw);
         parts.push("--duration " + String(Number.isFinite(durNum) ? Math.max(0, durNum) : 30));
+        const pMode = document.getElementById("payload-mode").value;
+        parts.push("--payload-mode " + pMode);
+        try {
+          const sizes = resolvePayloadBytes();
+          if (pMode === "fixed") {
+            parts.push("--payload " + String(sizes.fixed));
+          } else {
+            parts.push("--payload-min " + String(sizes.min));
+            parts.push("--payload-max " + String(sizes.max));
+          }
+        } catch (e) {
+          parts.push("# payload: " + String(e.message || e));
+        }
       }
-      if (proto !== "udp") parts.push("--tcp_state " + shellQuote(document.getElementById("tcp-state").value.trim()));
-      parts.push("--status " + shellQuote(document.getElementById("status").value.trim()));
+      if (trafficMode !== "live") {
+        if (proto !== "udp") parts.push("--tcp_state " + shellQuote(document.getElementById("tcp-state").value.trim()));
+        parts.push("--status " + shellQuote(document.getElementById("status").value.trim()));
+      }
       parts.push("--parallel-mode " + currentMode);
       parts.push(state.parallel ? "--parallel" : "--no-parallel");
       if (state.parallel) parts.push("--thread-count " + String(state.threadCount));
@@ -2621,7 +2914,20 @@
         body.pattern = document.getElementById("pattern").value;
         if (body.pattern === "1:n" || body.pattern === "n:1") body.n = Number(document.getElementById("flow-n").value);
       }
-      if (body.proto === "tcp" || body.proto === "both") body.tcp_state = document.getElementById("tcp-state").value;
+      if (body.traffic_mode === "live") {
+        body.payload_mode = document.getElementById("payload-mode").value;
+        const sizes = resolvePayloadBytes();
+        if (body.payload_mode === "fixed") {
+          body.payload = sizes.fixed;
+          body.payload_unit = document.getElementById("payload-fixed-unit").value;
+        } else {
+          body.payload_min = sizes.min;
+          body.payload_max = sizes.max;
+          body.payload_unit = document.getElementById("payload-unit").value;
+        }
+      } else if (body.proto === "tcp" || body.proto === "both") {
+        body.tcp_state = document.getElementById("tcp-state").value;
+      }
       if (state.parallel) body.thread_count = Number(state.threadCount);
       return body;
     }
@@ -2629,9 +2935,13 @@
     function refreshForm() {
       showModeFields();
       showRelatedFields();
+      syncLiveRateOptions();
       applyRateCascade();
       previewCommand();
       updateStartButton();
+      if (typeof ircRefresh === "function") {
+        try { ircRefresh(); } catch (e) {}
+      }
     }
 
     function setMessage(text, kind) {
@@ -2652,7 +2962,14 @@
         logEl.textContent = data.log || "";
         if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
         const status = data.status || "";
-        setMessage("Status: " + status, status === "error" || status === "aborted" ? "error" : "success");
+        const warn = data.warning || "";
+        if (status === "error" || status === "aborted") {
+          setMessage("Status: " + status + (data.error ? (" — " + data.error) : ""), "error");
+        } else if (warn) {
+          setMessage("Status: " + status + " — " + warn, "success");
+        } else {
+          setMessage("Status: " + status, "success");
+        }
         if (status === "queued" || status === "running") {
           pollTimer = setTimeout(pollRun, 1500);
         } else {
@@ -2679,10 +2996,19 @@
       updateStartButton();
       setMessage("Starting…", "");
       try {
+        let body;
+        try {
+          body = collectPayload();
+        } catch (payloadErr) {
+          runActive = false;
+          updateStartButton();
+          setMessage(String(payloadErr.message || payloadErr), "error");
+          return;
+        }
         const response = await fetch("/api/ipfix/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(collectPayload())
+          body: JSON.stringify(body)
         });
         const data = await response.json();
         if (!response.ok) {

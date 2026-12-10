@@ -210,12 +210,14 @@
           </div>
           <div id="custom-range-row" class="grid hidden" style="margin-bottom:0.5rem;">
             <div>
-              <label for="range-from">From (UTC)</label>
-              <input type="datetime-local" id="range-from" />
+              <label for="range-from">From (browser time)</label>
+              <input type="datetime-local" id="range-from" step="1" />
+              <div id="range-from-utc" style="font-size:0.78rem;color:#6b7280;margin-top:0.25rem;font-family:monospace;">UTC —</div>
             </div>
             <div>
-              <label for="range-to">To (UTC)</label>
-              <input type="datetime-local" id="range-to" />
+              <label for="range-to">To (browser time)</label>
+              <input type="datetime-local" id="range-to" step="1" />
+              <div id="range-to-utc" style="font-size:0.78rem;color:#6b7280;margin-top:0.25rem;font-family:monospace;">UTC —</div>
             </div>
           </div>
           <div id="range-preview" style="font-size:0.83rem; color:#6b7280;"></div>
@@ -273,12 +275,14 @@
           </div>
           <div id="sc-pl-custom-range-row" class="grid hidden" style="margin-bottom:0.5rem;">
             <div>
-              <label for="sc-pl-range-from">From (UTC)</label>
-              <input type="datetime-local" id="sc-pl-range-from" />
+              <label for="sc-pl-range-from">From (browser time)</label>
+              <input type="datetime-local" id="sc-pl-range-from" step="1" />
+              <div id="sc-pl-range-from-utc" style="font-size:0.78rem;color:#6b7280;margin-top:0.25rem;font-family:monospace;">UTC —</div>
             </div>
             <div>
-              <label for="sc-pl-range-to">To (UTC)</label>
-              <input type="datetime-local" id="sc-pl-range-to" />
+              <label for="sc-pl-range-to">To (browser time)</label>
+              <input type="datetime-local" id="sc-pl-range-to" step="1" />
+              <div id="sc-pl-range-to-utc" style="font-size:0.78rem;color:#6b7280;margin-top:0.25rem;font-family:monospace;">UTC —</div>
             </div>
           </div>
           <div id="sc-pl-range-preview" style="font-size:0.83rem; color:#6b7280;"></div>
@@ -419,16 +423,38 @@
     function isoOffset(hours) {
       return new Date(Date.now() - hours * 3600 * 1000).toISOString();
     }
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+    // Same pattern for UTC and browser: YYYY-MM-DD HH:MM:SS
+    function fmtUtcPattern(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate())
+        + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds());
+    }
+    function fmtLocalPattern(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+        + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    }
+    function localInputToIso(val) {
+      // datetime-local is browser-local; Date parses it as local → ISO UTC
+      return val ? new Date(val).toISOString() : null;
+    }
+    function setUtcHint(el, iso) {
+      if (!el) return;
+      el.textContent = iso ? ('UTC ' + fmtUtcPattern(iso)) : 'UTC —';
+    }
     // Returns { since, until } as ISO strings (or null for "all")
     function getTimeRange() {
       if (activePreset === 'all') return { since: null, until: null };
       if (activePreset === 'custom') {
-        // datetime-local values are in LOCAL time; convert to UTC ISO
-        const fromVal = rangeFromEl.value;  // "YYYY-MM-DDTHH:MM"
-        const toVal   = rangeToEl.value;
-        const since = fromVal ? new Date(fromVal).toISOString() : null;
-        const until = toVal   ? new Date(toVal).toISOString()   : null;
-        return { since, until };
+        return {
+          since: localInputToIso(rangeFromEl.value),
+          until: localInputToIso(rangeToEl.value),
+        };
       }
       const hours = PRESET_HOURS[activePreset];
       return { since: isoOffset(hours), until: null };
@@ -436,12 +462,16 @@
 
     function updateRangePreview() {
       const { since, until } = getTimeRange();
+      setUtcHint(document.getElementById('range-from-utc'), since);
+      setUtcHint(document.getElementById('range-to-utc'), until);
       if (!since && !until) {
         rangePreview.textContent = 'Entire log will be analysed (no time filter).';
         return;
       }
-      const fmt = (iso) => iso ? iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '—';
-      rangePreview.textContent = `Window: ${fmt(since)} → ${fmt(until || isoNow())}`;
+      const end = until || isoNow();
+      rangePreview.textContent =
+        `UTC ${fmtUtcPattern(since)} → ${fmtUtcPattern(end)}  ·  `
+        + `Browser ${fmtLocalPattern(since)} → ${fmtLocalPattern(end)}`;
     }
 
     document.querySelectorAll('.time-preset').forEach(btn => {
@@ -454,7 +484,9 @@
       });
     });
     rangeFromEl.addEventListener('change', updateRangePreview);
+    rangeFromEl.addEventListener('input', updateRangePreview);
     rangeToEl.addEventListener('change', updateRangePreview);
+    rangeToEl.addEventListener('input', updateRangePreview);
     updateRangePreview();
 
     // Toggle local log path visibility
@@ -564,9 +596,10 @@
     function scPlGetTimeRange() {
       if (scPlActivePreset === 'all') return { since: null, until: null };
       if (scPlActivePreset === 'custom') {
-        const since = scPlRangeFromEl.value ? new Date(scPlRangeFromEl.value).toISOString() : null;
-        const until = scPlRangeToEl.value   ? new Date(scPlRangeToEl.value).toISOString()   : null;
-        return { since, until };
+        return {
+          since: localInputToIso(scPlRangeFromEl.value),
+          until: localInputToIso(scPlRangeToEl.value),
+        };
       }
       const hours = PRESET_HOURS[scPlActivePreset];
       return { since: isoOffset(hours), until: null };
@@ -574,12 +607,16 @@
 
     function scPlUpdateRangePreview() {
       const { since, until } = scPlGetTimeRange();
+      setUtcHint(document.getElementById('sc-pl-range-from-utc'), since);
+      setUtcHint(document.getElementById('sc-pl-range-to-utc'), until);
       if (!since && !until) {
         scPlRangePreview.textContent = 'All available logs in Fluentd will be analysed.';
         return;
       }
-      const fmt = (iso) => iso ? iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '—';
-      scPlRangePreview.textContent = `Window: ${fmt(since)} → ${fmt(until || isoNow())}`;
+      const end = until || isoNow();
+      scPlRangePreview.textContent =
+        `UTC ${fmtUtcPattern(since)} → ${fmtUtcPattern(end)}  ·  `
+        + `Browser ${fmtLocalPattern(since)} → ${fmtLocalPattern(end)}`;
     }
 
     document.querySelectorAll('.sc-pl-time-preset').forEach(btn => {
@@ -592,7 +629,9 @@
       });
     });
     scPlRangeFromEl.addEventListener('change', scPlUpdateRangePreview);
+    scPlRangeFromEl.addEventListener('input', scPlUpdateRangePreview);
     scPlRangeToEl.addEventListener('change', scPlUpdateRangePreview);
+    scPlRangeToEl.addEventListener('input', scPlUpdateRangePreview);
     scPlUpdateRangePreview();
 
     scPlFetchFreshEl.addEventListener('change', () => {
