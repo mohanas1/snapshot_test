@@ -1076,11 +1076,12 @@
   <!-- Fixed Top Action Bar -->
   <div class="job-top-bar">
     <div class="job-top-bar-left">
-      <span class="job-top-bar-title">{% if info.get('job_kind') == 'disk' %}Bulk VM Disk Job{% elif info.get('job_kind') == 'power' %}VM Power Operations{% elif info.get('job_kind') == 'recovery_delete' %}Recovery Points Delete Job{% elif info.get('job_kind') == 'pipeline' %}Full Pipeline Run (Disk + Snapshot){% elif info.get('job_kind') == 'cg_reports' %}CG Reports Download Job{% elif info.get('job_kind') == 'cg_data_loader' %}CG Data Loader Job{% elif info.get('job_kind') == 'ipfix' %}IPFIX Traffic Job{% elif info.get('job_kind') == 'sc_network_analyzer' %}SC Network Log Analyzer{% elif info.get('job_kind') == 'sc_security_analyzer' %}SC Security Reports Analyzer{% elif info.get('job_kind') == 'sc_pipeline_analyzer' %}SC Pipeline Analyzer{% elif info.get('job_kind') == 'data_platform_analyzer' %}Data Platform Analyzer{% else %}Bulk Snapshot Run{% endif %}</span>
+      <span class="job-top-bar-title">{% if info.get('job_kind') == 'disk' %}Bulk VM Disk Job{% elif info.get('job_kind') == 'power' %}VM Power Operations{% elif info.get('job_kind') == 'recovery_delete' %}Recovery Points Delete Job{% elif info.get('job_kind') == 'pipeline' %}Full Pipeline Run (Disk + Snapshot){% elif info.get('job_kind') == 'cg_reports' %}CG Reports Download Job{% elif info.get('job_kind') == 'cg_data_loader' %}CG Data Loader Job{% elif info.get('job_kind') == 'ipfix' %}IPFIX Traffic Job{% elif info.get('job_kind') == 'ipfix_multi' %}IPFIX Multi-Mode Job{% elif info.get('job_kind') == 'sc_network_analyzer' %}SC Network Log Analyzer{% elif info.get('job_kind') == 'sc_security_analyzer' %}SC Security Reports Analyzer{% elif info.get('job_kind') == 'sc_pipeline_analyzer' %}SC Pipeline Analyzer{% elif info.get('job_kind') == 'data_platform_analyzer' %}Data Platform Analyzer{% else %}Bulk Snapshot Run{% endif %}</span>
       <div class="job-top-bar-status">
         <span style="color: rgba(255,255,255,0.8); font-size: 0.875rem;">Status:</span>
         <span id="status-badge" class="status status-{{ info.status }}">{{ info.status }}</span>
       </div>
+      <span id="job-res-badge" class="poll-hint" title="Job process RSS / CPU; host MemAvailable" style="display:none;"></span>
       <span id="poll-hint" class="poll-hint">Refreshing…</span>
     </div>
     <div class="job-top-bar-actions">
@@ -1092,11 +1093,12 @@
         </div>
       </div>
       {% if info.get('job_kind') == 'sc_network_analyzer' %}
-      {# Download log / New run live in the SC export action bar; keep #dl for JS enablement #}
+      {# Download log also lives in the SC export action bar; keep #dl for JS enablement #}
       <a id="dl" class="btn disabled" href="{{ url_for('download', run_id=run_id) }}" download style="display:none;" aria-hidden="true">Download log</a>
+      <a class="btn secondary" href="{{ url_for('sc_page') }}">New run</a>
       {% else %}
       <a id="dl" class="btn disabled" href="{{ url_for('download', run_id=run_id) }}" download>Download log</a>
-      <a class="btn secondary" href="{% if info.get('job_kind') == 'ipfix' %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% elif info.get('job_kind') == 'data_platform_analyzer' %}{{ url_for('data_platform_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
+      <a class="btn secondary" href="{% if info.get('job_kind') in ('ipfix', 'ipfix_multi') %}{{ url_for('ipfix_traffic') }}{% elif info.get('job_kind') in ('sc_security_analyzer', 'sc_pipeline_analyzer') %}{{ url_for('sc_page') }}{% elif info.get('job_kind') == 'data_platform_analyzer' %}{{ url_for('data_platform_page') }}{% else %}{{ url_for('index') }}{% endif %}">New run</a>
       {% endif %}
     </div>
   </div>
@@ -1127,7 +1129,7 @@
   <div id="run-error" class="errbox" style="display:none;"></div>
   <div id="run-warning" class="warnbox" style="{% if info.get('warning') %}display:block;{% else %}display:none;{% endif %}">{% if info.get('warning') %}{{ info.get('warning') }}{% endif %}</div>
   <p id="cancel-msg" class="meta" style="display:none;"></p>
-  {% if info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer') %}
+  {% if info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'ipfix_multi', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer') %}
   <div id="snapshot-info-wrap" class="disk-progress" style="display:block; margin-top: 1rem;">
     <strong>Snapshot Run Info</strong>
     <div id="snapshot-info-grid" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin-top: 0.75rem;">
@@ -1527,9 +1529,26 @@
   </div>
   {% endif %}
 
-  {% if info.get('job_kind') == 'ipfix' %}
+  {% if info.get('job_kind') in ('ipfix', 'ipfix_multi') %}
   <div id="ipfix-summary-wrap" class="disk-progress" style="display:block; margin-top: 1rem;">
-    <strong>IPFIX Traffic Job Configuration</strong>
+    <strong>{% if info.get('job_kind') == 'ipfix_multi' %}IPFIX Multi-Mode Job{% else %}IPFIX Traffic Job Configuration{% endif %}</strong>
+    {% if info.get('job_kind') == 'ipfix_multi' %}
+    <div id="ipfix-multi-children" style="margin-top:0.75rem; display:grid; gap:0.5rem;">
+      {% set children = (info.get('summary') or {}).get('children') or [] %}
+      {% for ch in children %}
+      <div class="disk-summary-card" style="border-left:3px solid #3b82f6;">
+        <div class="disk-summary-card-label">Mode · {{ ch.get('parallel_mode') }}</div>
+        <div class="disk-summary-card-value" style="font-size:0.95rem;">
+          <a href="{{ ch.get('job_url') or url_for('job_status', run_id=ch.get('run_id')) }}">{{ ch.get('run_id') }}</a>
+        </div>
+        <div class="disk-summary-card-sub">Open child job for full per-mode log / TIMING</div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="help" style="margin-top:0.5rem;">
+      Children share the same VM pool — aggregate actual rate is sum of child rates but guests/SSH contention usually keeps it near single-mode ceiling (~40–50/s live), not N×.
+    </div>
+    {% endif %}
     <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem; margin-top: 0.75rem;">
       {% set summary = info.get('summary', {}) %}
       {% set traffic_mode = summary.get('traffic_mode', 'live') %}
@@ -1541,7 +1560,13 @@
       </div>
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Parallel Mode</div>
-        <div class="disk-summary-card-value">{{ summary.get('parallel_mode', '—') }}</div>
+        <div class="disk-summary-card-value" style="font-size:0.95rem;">
+          {% if summary.get('parallel_modes') %}
+            {{ summary.get('parallel_modes') | join(', ') }}
+          {% else %}
+            {{ summary.get('parallel_mode', '—') }}
+          {% endif %}
+        </div>
       </div>
       <div class="disk-summary-card">
         <div class="disk-summary-card-label">Protocol</div>
@@ -6626,12 +6651,12 @@
     const isDiskJob = {{ (info.get('job_kind') == 'disk') | tojson }};
     const isCgJob = {{ (info.get('job_kind') == 'cg_reports') | tojson }};
     const isCgDataLoaderJob = {{ (info.get('job_kind') == 'cg_data_loader') | tojson }};
-    const isIpfixJob = {{ (info.get('job_kind') == 'ipfix') | tojson }};
+    const isIpfixJob = {{ (info.get('job_kind') in ('ipfix', 'ipfix_multi')) | tojson }};
     const isScNetAnalyzerJob = {{ (info.get('job_kind') == 'sc_network_analyzer') | tojson }};
     const isScSecAnalyzerJob = {{ (info.get('job_kind') == 'sc_security_analyzer') | tojson }};
     const isScPlAnalyzerJob  = {{ (info.get('job_kind') == 'sc_pipeline_analyzer') | tojson }};
     const isDataPlatformJob  = {{ (info.get('job_kind') == 'data_platform_analyzer') | tojson }};
-    const isSnapshotJob = {{ (info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer')) | tojson }};
+    const isSnapshotJob = {{ (info.get('job_kind') not in ('disk', 'power', 'pipeline', 'recovery_delete', 'cg_reports', 'cg_data_loader', 'ipfix', 'ipfix_multi', 'sc_network_analyzer', 'sc_security_analyzer', 'sc_pipeline_analyzer', 'data_platform_analyzer')) | tojson }};
     const dl = document.getElementById('dl');
     const logEl = document.getElementById('log');
     const badge = document.getElementById('status-badge');
@@ -8170,6 +8195,35 @@
           hint.textContent =
             'Running for ' + formatElapsed(j.elapsed_running_sec) + '… (updates every 2s)' + waitBit;
         }
+        (function updateJobResources() {
+          const el = document.getElementById('job-res-badge');
+          if (!el) return;
+          const pr = j.process_resources || {};
+          const rss = pr.rss_human || null;
+          const cpu = (pr.cpu_pct != null && Number.isFinite(Number(pr.cpu_pct)))
+            ? (Number(pr.cpu_pct).toFixed(1) + '%')
+            : null;
+          const host = pr.host_mem_available_human || null;
+          if (!rss && !cpu && !host) {
+            el.style.display = 'none';
+            el.textContent = '';
+            return;
+          }
+          const parts = [];
+          if (rss) parts.push('RSS ' + rss);
+          if (cpu) parts.push('CPU ' + cpu);
+          if (host) parts.push('host free ' + host);
+          el.textContent = parts.join(' · ');
+          el.style.display = 'inline';
+          // Warn when job RSS is large or host free is low
+          const rssB = Number(pr.rss_bytes || 0);
+          const freeB = Number(pr.host_mem_available_bytes || 0);
+          if ((rssB > 0 && rssB >= 4 * 1024 * 1024 * 1024) || (freeB > 0 && freeB < 2 * 1024 * 1024 * 1024)) {
+            el.style.color = '#fecaca';
+          } else {
+            el.style.color = '';
+          }
+        })();
         if (j.running_started_at) {
           setJobStartedAtDisplay(j.running_started_at);
         }

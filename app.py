@@ -4213,6 +4213,162 @@ def _elapsed_running_seconds(info: dict) -> int | None:
         return None
 
 
+def _fmt_bytes_short(n: int | float | None) -> str:
+    if n is None:
+        return "—"
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "—"
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit, div in (("KiB", 1024), ("MiB", 1024**2), ("GiB", 1024**3)):
+        if n < div * 1024 or unit == "GiB":
+            return f"{n / div:.1f} {unit}"
+    return f"{n:.0f} B"
+
+
+def _read_proc_rss_bytes(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _read_proc_cpu_jiffies(pid: int) -> int | None:
+    """Return utime+stime jiffies for *pid* from /proc/<pid>/stat."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            raw = fh.read()
+        # comm may contain spaces/parens — split after last ')'
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # fields[11]=utime, fields[12]=stime (0-based after comm)
+        return int(fields[11]) + int(fields[12])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _child_pids(pid: int) -> list[int]:
+    kids: list[int] = []
+    try:
+        for name in os.listdir(f"/proc/{pid}/task"):
+            try:
+                with open(f"/proc/{pid}/task/{name}/children", encoding="utf-8") as fh:
+                    kids.extend(int(x) for x in fh.read().split() if x.isdigit())
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return kids
+
+
+def _host_mem_available_bytes() -> int | None:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _job_process_resources(run_id: str, info: dict) -> dict:
+    """Live RSS/CPU for the job subprocess (and direct children).
+
+    CPU%% is computed from /proc jiffies between polls; sample state is stored
+    on the in-memory run row.
+    """
+    out: dict[str, Any] = {
+        "pid": None,
+        "rss_bytes": None,
+        "rss_human": None,
+        "cpu_pct": None,
+        "host_mem_available_bytes": _host_mem_available_bytes(),
+        "host_mem_available_human": None,
+    }
+    avail = out["host_mem_available_bytes"]
+    if avail is not None:
+        out["host_mem_available_human"] = _fmt_bytes_short(avail)
+
+    if info.get("status") != "running":
+        # Prefer last sample recorded while running
+        last = info.get("process_resources") if isinstance(info.get("process_resources"), dict) else None
+        if last:
+            out.update({k: last.get(k) for k in ("pid", "rss_bytes", "rss_human", "cpu_pct") if k in last})
+        return out
+
+    proc = info.get("process")
+    if proc is None or not hasattr(proc, "pid"):
+        return out
+    try:
+        if proc.poll() is not None:
+            return out
+        pid = int(proc.pid)
+    except (TypeError, ValueError, OSError):
+        return out
+
+    pids = [pid] + _child_pids(pid)
+    rss_total = 0
+    cpu_jiffies = 0
+    have_cpu = False
+    for p in pids:
+        r = _read_proc_rss_bytes(p)
+        if r is not None:
+            rss_total += r
+        c = _read_proc_cpu_jiffies(p)
+        if c is not None:
+            cpu_jiffies += c
+            have_cpu = True
+
+    out["pid"] = pid
+    out["rss_bytes"] = rss_total if rss_total > 0 else None
+    out["rss_human"] = _fmt_bytes_short(out["rss_bytes"])
+
+    now = time.monotonic()
+    cpu_pct: float | None = None
+    with runs_lock:
+        row = runs.get(run_id)
+        prev = None
+        if isinstance(row, dict):
+            prev = row.get("_cpu_sample")
+        if have_cpu and isinstance(prev, dict) and prev.get("jiffies") is not None:
+            try:
+                dt_sec = now - float(prev["t"])
+                dj = cpu_jiffies - int(prev["jiffies"])
+                if dt_sec > 0.05 and dj >= 0:
+                    try:
+                        clk = int(os.sysconf("SC_CLK_TCK")) or 100
+                    except (ValueError, OSError, AttributeError, TypeError):
+                        clk = 100
+                    cpu_pct = round((dj / clk) / dt_sec * 100.0, 1)
+            except (TypeError, ValueError, ZeroDivisionError):
+                cpu_pct = None
+        if isinstance(row, dict) and have_cpu:
+            row["_cpu_sample"] = {"t": now, "jiffies": cpu_jiffies}
+            # Keep a public snapshot for finished-state display
+            snap = {
+                "pid": pid,
+                "rss_bytes": out["rss_bytes"],
+                "rss_human": out["rss_human"],
+                "cpu_pct": cpu_pct,
+                "host_mem_available_bytes": out["host_mem_available_bytes"],
+                "host_mem_available_human": out["host_mem_available_human"],
+                "sampled_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+            row["process_resources"] = snap
+
+    out["cpu_pct"] = cpu_pct
+    return out
+
+
 @app.route("/job/<run_id>")
 def job_status(run_id: str):
     info = _get_run_info(run_id)
@@ -4323,6 +4479,7 @@ def api_job(run_id: str):
     disk_mode = str(info.get("disk_op_mode") or "")
     if not disk_mode and isinstance(summ, dict):
         disk_mode = str(summ.get("disk_op_mode") or "")
+    process_resources = _job_process_resources(run_id, info)
     return jsonify(
         {
             "run_id": run_id,
@@ -4344,7 +4501,8 @@ def api_job(run_id: str):
             "snapshot_progress": info.get("snapshot_progress"),
             "power_progress": info.get("power_progress"),
             "pipeline_progress": info.get("pipeline_progress"),
-            "ipfix_live_stats": info.get("ipfix_live_stats") if jk == "ipfix" else None,
+            "ipfix_live_stats": info.get("ipfix_live_stats") if jk in ("ipfix", "ipfix_multi") else None,
+            "process_resources": process_resources,
             "warning": info.get("warning") or "",
             "sc_pipeline_logs_url": url_for("api_sc_pipeline_parsed_logs", run_id=run_id) if jk == "sc_pipeline_analyzer" else None,
             "cg_live_logs": [
@@ -10691,25 +10849,210 @@ def api_ipfix_vms_file():
     )
 
 
+def _normalize_ipfix_modes(payload: dict[str, Any]) -> list[str]:
+    """Accept parallel_modes[] and/or parallel_mode; return unique valid modes."""
+    raw = payload.get("parallel_modes")
+    modes: list[str] = []
+    if isinstance(raw, list):
+        modes = [str(m or "").strip().lower() for m in raw if str(m or "").strip()]
+    single = str(payload.get("parallel_mode") or "").strip().lower()
+    if single and single not in modes:
+        modes.insert(0, single)
+    # de-dupe preserve order
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in modes:
+        if m in seen:
+            continue
+        if m not in IPFIX_PARALLEL_MODES:
+            raise ValueError("parallel_mode must be one of " + ", ".join(IPFIX_PARALLEL_MODES))
+        seen.add(m)
+        out.append(m)
+    if not out:
+        raise ValueError("Select at least one parallel mode")
+    return out
+
+
+def _enqueue_ipfix_multi_run(payload: dict[str, Any], modes: list[str]) -> str:
+    """Parent IPFIX job that owns one child run per parallel mode."""
+    parent_id, _ = _allocate_run_id_and_path("ipfix-multi")
+    log_dir = _run_log_dir(parent_id)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    queued_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    cancel_ev = threading.Event()
+
+    def _job_path(rid: str) -> str:
+        # Avoid url_for here/in watcher threads (no request/app context).
+        return f"/job/{rid}"
+
+    child_ids: list[str] = []
+    child_meta: list[dict[str, Any]] = []
+    for mode in modes:
+        child_payload = dict(payload)
+        child_payload["parallel_mode"] = mode
+        child_payload.pop("parallel_modes", None)
+        cmd, summary = _build_ipfix_command(child_payload)
+        summary["parent_run_id"] = parent_id
+        summary["multi_mode"] = True
+        child_id = _enqueue_ipfix_run(cmd, summary)
+        child_ids.append(child_id)
+        child_meta.append({
+            "run_id": child_id,
+            "parallel_mode": mode,
+            "job_url": _job_path(child_id),
+        })
+
+    parent_summary = {
+        "traffic_mode": str(payload.get("traffic_mode") or "live"),
+        "pc_ip": str(payload.get("pc_ip") or ""),
+        "parallel_modes": list(modes),
+        "child_run_ids": list(child_ids),
+        "children": child_meta,
+        "vm_count": len(payload.get("selected_ips") or []),
+        "multi_mode": True,
+        "thread_count": payload.get("thread_count"),
+        "rate": payload.get("rate"),
+        "proto": payload.get("proto"),
+        "pattern": payload.get("pattern"),
+        "loop_count": payload.get("loop_count") or 1,
+    }
+    with open(log_dir / "file_1.log", "w", encoding="utf-8") as fh:
+        fh.write(
+            f"{queued_at} [INFO] IPFIX multi-mode parent: modes={','.join(modes)} "
+            f"children={','.join(child_ids)}\n"
+        )
+
+    with runs_lock:
+        runs[parent_id] = {
+            "status": "running",
+            "log_path": str(log_dir),
+            "error": "",
+            "base_url": "",
+            "pc_host": str(payload.get("pc_ip") or ""),
+            "pc_host_key": _pc_host_key(str(payload.get("pc_ip") or "")),
+            "queued_at": queued_at,
+            "running_started_at": queued_at,
+            "cancel_event": cancel_ev,
+            "job_kind": "ipfix_multi",
+            "job_details": dict(parent_summary),
+            "summary": dict(parent_summary),
+            "child_run_ids": list(child_ids),
+        }
+
+    def _parent_watch() -> None:
+        try:
+            while True:
+                if cancel_ev.is_set():
+                    with runs_lock:
+                        for cid in child_ids:
+                            child = runs.get(cid)
+                            if child and isinstance(child.get("cancel_event"), threading.Event):
+                                child["cancel_event"].set()
+                statuses = []
+                agg = {
+                    "completed_flows": 0, "successful_flows": 0, "failed_flows": 0,
+                    "asked_rate_per_sec": float(parent_summary.get("rate") or 0),
+                    "actual_rate_per_sec": 0.0, "overall_rate_per_sec": 0.0,
+                    "elapsed_sec": 0, "plan_flows": 0, "total_flows": 0,
+                    "loop_count": int(parent_summary.get("loop_count") or 1),
+                    "loops_done": 0, "rate_paced": bool(float(parent_summary.get("rate") or 0) > 0),
+                    "children": [],
+                }
+                rates = []
+                with runs_lock:
+                    for cid in child_ids:
+                        child = runs.get(cid) or {}
+                        st = str(child.get("status") or "")
+                        statuses.append(st)
+                        live = dict(child.get("ipfix_live_stats") or {})
+                        mode = (child.get("summary") or {}).get("parallel_mode") or ""
+                        agg["completed_flows"] += int(live.get("completed_flows") or 0)
+                        agg["successful_flows"] += int(live.get("successful_flows") or 0)
+                        agg["failed_flows"] += int(live.get("failed_flows") or 0)
+                        agg["plan_flows"] += int(live.get("plan_flows") or 0)
+                        agg["total_flows"] += int(live.get("total_flows") or 0)
+                        agg["elapsed_sec"] = max(agg["elapsed_sec"], int(live.get("elapsed_sec") or 0))
+                        agg["loops_done"] = max(agg["loops_done"], int(live.get("loops_done") or 0))
+                        r = float(live.get("actual_rate_per_sec") or 0)
+                        if r > 0:
+                            rates.append(r)
+                        agg["children"].append({
+                            "run_id": cid,
+                            "parallel_mode": mode,
+                            "status": st,
+                            "completed_flows": int(live.get("completed_flows") or 0),
+                            "successful_flows": int(live.get("successful_flows") or 0),
+                            "failed_flows": int(live.get("failed_flows") or 0),
+                            "actual_rate_per_sec": r,
+                            "job_url": _job_path(cid),
+                        })
+                    if rates:
+                        agg["actual_rate_per_sec"] = round(sum(rates), 3)
+                        agg["overall_rate_per_sec"] = agg["actual_rate_per_sec"]
+                    row = runs.get(parent_id)
+                    if row is not None:
+                        row["ipfix_live_stats"] = dict(agg)
+
+                done = all(s in ("complete", "error", "aborted", "done") for s in statuses) and statuses
+                if done or (cancel_ev.is_set() and all(s in ("complete", "error", "aborted", "done", "queued") for s in statuses)):
+                    with runs_lock:
+                        row = runs.get(parent_id)
+                        if row is not None and row.get("status") != "error":
+                            if cancel_ev.is_set():
+                                row["status"] = "aborted"
+                                row["error"] = "Cancelled by user."
+                            elif any(s == "error" for s in statuses):
+                                row["status"] = "complete"
+                                row["warning"] = "One or more mode children finished with errors."
+                            else:
+                                row["status"] = "complete"
+                            row["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                    break
+                time.sleep(1.5)
+        except Exception as exc:
+            IPFIX_LOGGER.exception("IPFIX multi parent watch failed")
+            with runs_lock:
+                row = runs.get(parent_id)
+                if row is not None:
+                    row["status"] = "error"
+                    row["error"] = str(exc)
+                    row["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    thread = threading.Thread(target=_parent_watch, daemon=True, name=f"ipfix-multi-{parent_id[:12]}")
+    with runs_lock:
+        if parent_id in runs:
+            runs[parent_id]["thread"] = thread
+    thread.start()
+    return parent_id
+
+
 @app.route("/api/ipfix/start", methods=["POST"])
 def api_ipfix_start():
-    """Start ipfix_test.py with the form values for the selected parallel mode."""
+    """Start IPFIX with one or more parallel modes (multi → parent + children)."""
     payload = request.get_json(silent=True) or {}
     try:
-        cmd, summary = _build_ipfix_command(payload)
-        run_id = _enqueue_ipfix_run(cmd, summary)
+        modes = _normalize_ipfix_modes(payload)
+        if len(modes) == 1:
+            payload = dict(payload)
+            payload["parallel_mode"] = modes[0]
+            cmd, summary = _build_ipfix_command(payload)
+            run_id = _enqueue_ipfix_run(cmd, summary)
+        else:
+            # Note: concurrent modes share the same VMs — aggregate rate is not N× single-mode.
+            run_id = _enqueue_ipfix_multi_run(payload, modes)
     except (ValueError, FileNotFoundError) as exc:
         return jsonify({"ok": False, "message": str(exc)}), 400
     except Exception as exc:
         IPFIX_LOGGER.exception("Failed to start IPFIX traffic job")
         return jsonify({"ok": False, "message": str(exc)}), 500
-    return jsonify({"ok": True, "run_id": run_id, "job_url": url_for("job_status", run_id=run_id)})
+    return jsonify({"ok": True, "run_id": run_id, "job_url": url_for("job_status", run_id=run_id), "modes": modes})
 
 
 @app.route("/api/ipfix/<run_id>")
 def api_ipfix_status(run_id: str):
     info = _get_run_info(run_id)
-    if not info or str(info.get("job_kind") or "") != "ipfix":
+    kind = str(info.get("job_kind") or "") if info else ""
+    if not info or kind not in ("ipfix", "ipfix_multi"):
         return jsonify({"ok": False, "message": "IPFIX run not found"}), 404
     text, truncated = _read_ipfix_log(Path(info["log_path"]))
     return jsonify(
@@ -10719,9 +11062,12 @@ def api_ipfix_status(run_id: str):
             "status": info.get("status") or "",
             "error": info.get("error") or "",
             "warning": info.get("warning") or "",
+            "job_kind": kind,
             "log": text,
             "log_truncated": truncated,
             "summary": info.get("summary"),
+            "ipfix_live_stats": info.get("ipfix_live_stats"),
+            "child_run_ids": info.get("child_run_ids") or (info.get("summary") or {}).get("child_run_ids") or [],
         }
     )
 
@@ -10730,7 +11076,8 @@ def api_ipfix_status(run_id: str):
 def api_ipfix_cancel(run_id: str):
     with runs_lock:
         info = runs.get(run_id)
-        if not info or str(info.get("job_kind") or "") != "ipfix":
+        kind = str(info.get("job_kind") or "") if info else ""
+        if not info or kind not in ("ipfix", "ipfix_multi"):
             return jsonify({"ok": False, "message": "IPFIX run not found"}), 404
         ev = info.get("cancel_event")
         status = str(info.get("status") or "").lower()
@@ -10739,6 +11086,12 @@ def api_ipfix_cancel(run_id: str):
                 return jsonify({"ok": False, "message": f"Run already finished ({status})."}), 400
             return jsonify({"ok": False, "message": "This run cannot be cancelled."}), 400
         ev.set()
+        # Parent cancel also stops children.
+        if kind == "ipfix_multi":
+            for cid in (info.get("child_run_ids") or []):
+                child = runs.get(cid)
+                if child and isinstance(child.get("cancel_event"), threading.Event):
+                    child["cancel_event"].set()
     return jsonify({"ok": True, "message": "Stop requested."})
 
 

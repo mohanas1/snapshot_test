@@ -21,13 +21,17 @@ import csv
 import json
 import logging
 import math
+import multiprocessing as mp
+import os
 import re
 import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,6 +66,9 @@ EXTRA_POD_KEYWORDS: list[str] = [
     "nats",
 ]
 LOG_RECEIVER_FILENAME: str = "file.log.log"
+# Fluentd rotates to file.log.log.<YYYYMMDDHHMMSS> then compresses to .gz
+LOG_RECEIVER_GLOB: str = "file.log.log*"
+_ROTATED_LOG_RE = re.compile(r"^file\.log\.log\.(\d{14})(\.gz)?$")
 
 # MSP kubeconfig cluster name
 MSP_CLUSTER_NAME: str = "nc"
@@ -167,23 +174,132 @@ def discover_log_path(kubeconfig: Path, namespace: str, pod: str,
     return chosen
 
 
-def discover_all_log_paths(kubeconfig: Path, namespace: str, pod: str,
-                           base: str, keyword: str, filename: str) -> list[str]:
-    """
-    Return ALL remote log paths inside the fluentd pod that match the keyword.
+def _rotation_closed_ts(basename: str) -> "str | None":
+    """Return YYYYMMDDHHMMSS closed/rotation stamp from a fluentd log basename, else None."""
+    m = _ROTATED_LOG_RE.match(basename)
+    return m.group(1) if m else None
 
-    Handles multiple replicas: e.g. two pods ncm-network-log-receiver-xxx-a
-    and ncm-network-log-receiver-xxx-b each produce a separate log file under
-    FLUENTD_LOG_BASE.
+
+def _dt_to_compact_ts(dt: "datetime | None") -> "str | None":
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+
+
+def select_remote_paths_for_window(
+    paths: list[str],
+    since: "datetime | None" = None,
+    until: "datetime | None" = None,
+) -> list[str]:
+    """Keep active + rotated fluentd files whose closed time overlaps [since, until].
+
+    Rotated names are ``file.log.log.<YYYYMMDDHHMMSS>[.gz]`` — the stamp is close/rotate
+    time. Selection mirrors Fluentd Log Fetcher:
+
+    - Per replica directory, sort rotated files by closed stamp.
+    - Start including at the first file with closed_ts >= since.
+    - Keep including through (and including) the first file with closed_ts >= until.
+    - If the window reaches past the last rotated file, also keep ``file.log.log``.
+    - With no window, keep every discovered ``file.log.log*`` path.
     """
+    if not paths:
+        return []
+    if not since and not until:
+        return list(paths)
+
+    from_ts = _dt_to_compact_ts(since) or "00000000000000"
+    to_ts = _dt_to_compact_ts(until) or "99999999999999"
+
+    by_dir: dict[str, list[str]] = defaultdict(list)
+    for p in paths:
+        by_dir[str(Path(p).parent)].append(p)
+
+    selected: list[str] = []
+    for _dir, dir_paths in sorted(by_dir.items()):
+        rotated: list[tuple[str, str]] = []  # (ts, path)
+        active: list[str] = []
+        for p in dir_paths:
+            base = Path(p).name
+            ts = _rotation_closed_ts(base)
+            if ts:
+                rotated.append((ts, p))
+            elif base == LOG_RECEIVER_FILENAME or base.startswith(LOG_RECEIVER_FILENAME + "."):
+                # Active current file, or unexpected suffix — treat basename==file.log.log as active
+                if base == LOG_RECEIVER_FILENAME:
+                    active.append(p)
+                else:
+                    # Unknown variant; keep when no better signal
+                    active.append(p)
+        rotated.sort(key=lambda t: t[0])
+
+        started = False
+        done = False
+        last_ts = ""
+        for ts, path in rotated:
+            last_ts = ts
+            if not started:
+                if ts >= from_ts:
+                    started = True
+                    selected.append(path)
+                    if ts >= to_ts:
+                        done = True
+                        break
+            else:
+                selected.append(path)
+                if ts >= to_ts:
+                    done = True
+                    break
+
+        if started:
+            if not done and active:
+                selected.extend(active)
+        elif active:
+            # No rotated boundary inside the window — keep active when the window
+            # is newer than the last rotation, or when there were no rotations.
+            if not last_ts or from_ts > last_ts:
+                selected.extend(active)
+            else:
+                # Window may still overlap active content; keep active as fallback.
+                selected.extend(active)
+
+    log.info(
+        "Time-window file select: kept %d/%d remote path(s) for %s..%s",
+        len(selected), len(paths), from_ts, to_ts,
+    )
+    return selected
+
+
+def discover_all_log_paths(kubeconfig: Path, namespace: str, pod: str,
+                           base: str, keyword: str, filename: str,
+                           *,
+                           since: "datetime | None" = None,
+                           until: "datetime | None" = None,
+                           include_rotated: bool = True) -> list[str]:
+    """
+    Return remote log paths inside the fluentd pod that match the keyword.
+
+    Handles multiple replicas and, when *include_rotated* is True, also rotated
+    / gzipped siblings (``file.log.log.<YYYYMMDDHHMMSS>[.gz]``). When *since* /
+    *until* are set, rotated files are filtered by closed/creation stamp.
+    """
+    # Rotated/gz siblings are only useful when a time window can prune them;
+    # without since/until, stick to the active file.log.log (previous behavior).
+    want_rotated = bool(include_rotated and (since or until))
+    name_pat = LOG_RECEIVER_GLOB if want_rotated else filename
     cmd = [
         "kubectl", "--kubeconfig", str(kubeconfig),
         "exec", "-n", namespace, pod,
-        "--", "find", base, "-name", filename, "-path", f"*{keyword}*",
+        "--", "find", base, "-name", name_pat, "-path", f"*{keyword}*",
     ]
-    result = _run(cmd, capture=True, timeout=30)
+    result = _run(cmd, capture=True, timeout=60)
     paths = [p.strip() for p in result.stdout.splitlines() if p.strip()]
-    log.info("Found %d log path(s) for keyword '%s': %s", len(paths), keyword, paths)
+    # Prefer stable order: directory then basename
+    paths.sort()
+    log.info("Found %d log path(s) for keyword '%s' (pattern %s)", len(paths), keyword, name_pat)
+    if want_rotated:
+        paths = select_remote_paths_for_window(paths, since, until)
     return paths
 
 
@@ -201,7 +317,7 @@ def fetch_log_from_pc(kubeconfig: Path, namespace: str, pod: str,
         f"{pod}:{remote_path}",
         str(local_path),
     ]
-    _run(cmd, timeout=120)
+    _run(cmd, timeout=600)
     size = local_path.stat().st_size
     log.info("Log fetched → %s (%.1f KB)", local_path, size / 1024)
 
@@ -223,6 +339,34 @@ def _pod_name_from_path(remote_path: str) -> str:
     return Path(remote_path).parent.name.replace(".", "-")[:60]
 
 
+def _local_name_for_remote(remote_path: str) -> str:
+    """Build a unique local basename for a remote fluentd log path."""
+    pod_name = _pod_name_from_path(remote_path)
+    base = Path(remote_path).name
+    rot = _rotation_closed_ts(base)
+    if rot:
+        return f"{pod_name}.{rot}.log"
+    return f"{pod_name}.log"
+
+
+def _maybe_decompress_log_bytes(remote_path: str, data: bytes) -> bytes:
+    """If *remote_path* is a .gz fluentd rotation, gunzip; otherwise return *data*."""
+    if not remote_path.endswith(".gz") and not Path(remote_path).name.endswith(".gz"):
+        return data
+    import gzip
+    import io
+    try:
+        plain = gzip.GzipFile(fileobj=io.BytesIO(data)).read()
+        log.info(
+            "Unzipped %s → %.1f KB (was %.1f KB compressed)",
+            Path(remote_path).name, len(plain) / 1024, len(data) / 1024,
+        )
+        return plain
+    except OSError as exc:
+        log.warning("gzip decompress failed for %s: %s — keeping raw bytes", remote_path, exc)
+        return data
+
+
 def _iter_log_lines(*paths: "Path | None") -> "Iterator[str]":
     """Yield all text lines from one or more log files in sequence.
 
@@ -236,6 +380,90 @@ def _iter_log_lines(*paths: "Path | None") -> "Iterator[str]":
             yield from fh
 
 
+class ProcessingProgress:
+    """Track per-service file analysis and emit job-page-friendly progress lines.
+
+    Thread-safe so receiver / nats / ndp / diis can run in parallel.
+
+    Example::
+        10:10:10  INFO  1/3 diis processing started, receiver 10/10 done, nats 13/13 done
+        10:11:50  INFO  1/3 diis processing completed, receiver 10/10 done, nats 13/13 done
+    """
+
+    def __init__(self) -> None:
+        self._stages: dict[str, dict[str, int]] = {}
+        self._order: list[str] = []
+        self._lock = threading.Lock()
+
+    def register(self, name: str, total: int) -> None:
+        total_i = max(0, int(total))
+        with self._lock:
+            self._stages[name] = {"total": total_i, "done": 0}
+            if name not in self._order:
+                self._order.append(name)
+
+    def _others_status_unlocked(self, current: str) -> str:
+        parts: list[str] = []
+        for name in self._order:
+            if name == current:
+                continue
+            st = self._stages[name]
+            total = st["total"]
+            done = st["done"]
+            if total <= 0:
+                parts.append(f"{name} skipped")
+            elif done >= total:
+                parts.append(f"{name} {total}/{total} done")
+            else:
+                parts.append(f"{name} {done}/{total}")
+        return ", ".join(parts)
+
+    @staticmethod
+    def _flush() -> None:
+        for handler in logging.root.handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def start_file(self, name: str, index: int, file_label: str = "") -> None:
+        with self._lock:
+            st = self._stages.get(name) or {"total": index, "done": 0}
+            total = st["total"] or index
+            others = self._others_status_unlocked(name)
+        label = f" ({file_label})" if file_label else ""
+        msg = f"{index}/{total} {name} processing started{label}"
+        if others:
+            msg = f"{msg}, {others}"
+        log.info("%s", msg)
+        self._flush()
+
+    def complete_file(self, name: str, index: int, file_label: str = "") -> None:
+        with self._lock:
+            st = self._stages.setdefault(name, {"total": index, "done": 0})
+            st["done"] += 1
+            total = st["total"] or index
+            others = self._others_status_unlocked(name)
+        label = f" ({file_label})" if file_label else ""
+        msg = f"{index}/{total} {name} processing completed{label}"
+        if others:
+            msg = f"{msg}, {others}"
+        log.info("%s", msg)
+        self._flush()
+
+
+def _existing_files(path: "Path | list[Path] | None") -> list[Path]:
+    if path is None:
+        return []
+    items = path if isinstance(path, list) else [path]
+    return [p for p in items if p and p.is_file()]
+
+
 def fetch_replica_logs(
     kubeconfig: Path,
     namespace: str,
@@ -243,9 +471,11 @@ def fetch_replica_logs(
     remote_paths: list[str],
     out_dir: Path,
 ) -> "tuple[list[Path], int]":
-    """Fetch each replica log into its own file named after the pod.
+    """Fetch each remote log into its own local file.
 
-    Files are saved as ``<out_dir>/<pod_name>.log``.
+    Active files save as ``<pod_name>.log``; rotated files as
+    ``<pod_name>.<YYYYMMDDHHMMSS>.log``. Gzipped rotations are decompressed
+    before writing so analysis always reads plain text.
 
     Returns ``(list_of_local_paths, total_bytes)``.
     """
@@ -259,14 +489,13 @@ def fetch_replica_logs(
     total_bytes = 0
 
     for rp in remote_paths:
-        pod_name = _pod_name_from_path(rp)
-        local_path = out_dir / f"{pod_name}.log"
-        # Avoid overwriting if two replicas happen to have the same pod-name slug
+        stem = _local_name_for_remote(rp)
+        local_path = out_dir / stem
         if local_path.exists():
             suffix = 1
-            while (out_dir / f"{pod_name}-{suffix}.log").exists():
+            while (out_dir / f"{local_path.stem}-{suffix}.log").exists():
                 suffix += 1
-            local_path = out_dir / f"{pod_name}-{suffix}.log"
+            local_path = out_dir / f"{local_path.stem}-{suffix}.log"
 
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp_path = Path(tmp.name)
@@ -277,13 +506,14 @@ def fetch_replica_logs(
                 f"{pod}:{rp}",
                 str(tmp_path),
             ]
-            _run(cmd, timeout=120)
-            chunk = tmp_path.read_bytes()
+            # Rotated gz / large active files can exceed 100MB
+            _run(cmd, timeout=600)
+            chunk = _maybe_decompress_log_bytes(rp, tmp_path.read_bytes())
             local_path.write_bytes(chunk)
             total_bytes += len(chunk)
             log.info(
-                "Saved replica log → %s (%.1f KB)",
-                local_path.name, len(chunk) / 1024,
+                "Saved replica log → %s from %s (%.1f KB)",
+                local_path.name, Path(rp).name, len(chunk) / 1024,
             )
             local_paths.append(local_path)
         except Exception as exc:
@@ -577,11 +807,59 @@ def summary(values: list[float]) -> dict:
     }
 
 
-def load_json_lines(path: Path) -> tuple[list[tuple[int, dict]], list[tuple[int, str]]]:
+# High-volume debug lines kept on disk in the raw replica files but skipped from
+# the in-memory parse tree (they dominate RAM and are not needed for the report).
+_SKIP_JSON_SUBSTR = (
+    '"FlowBatch flow record"',
+    '"Flush interval triggered flush"',
+    '"BatchingPublisher: flush called but no messages to flush."',
+)
+
+# If MemAvailable falls below this, receiver file concurrency drops to 1.
+_LOW_MEM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_RECEIVER_MAX_WORKERS = 4
+_PLAIN_SAMPLE_CAP = 100
+
+
+def _mem_available_bytes() -> int | None:
+    """Return MemAvailable from /proc/meminfo, or None if unavailable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    # kB
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _receiver_worker_count(n_files: int) -> int:
+    """Cap receiver parallelism at 4; force 1 when free RAM < 2 GiB."""
+    n = max(1, min(_RECEIVER_MAX_WORKERS, int(n_files)))
+    avail = _mem_available_bytes()
+    if avail is not None and avail < _LOW_MEM_BYTES:
+        log.warning(
+            "Low memory: MemAvailable=%.1f GiB (< 2 GiB) — receiver concurrency=1",
+            avail / (1024 ** 3),
+        )
+        return 1
+    return n
+
+
+def load_json_lines(
+    path: Path,
+) -> tuple[list[tuple[int, dict]], list[tuple[int, str]], int]:
+    """Parse receiver JSON lines into memory.
+
+    Skips bulky per-flow / flush debug lines (raw files remain on disk for
+    drill-down). Returns ``(records, plain_lines, skipped_debug_count)``.
+    """
     # Matches Kubernetes log-stream prefixes like "2026-10-15T13:50:34.042809330Z "
     _K8S_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+")
     records: list[tuple[int, dict]] = []
     plain: list[tuple[int, str]] = []
+    skipped = 0
     with path.open(errors="replace") as handle:
         for line_no, line in enumerate(handle, 1):
             text = ANSI.sub("", line.strip())
@@ -593,11 +871,53 @@ def load_json_lines(path: Path) -> tuple[list[tuple[int, dict]], list[tuple[int,
             if not text.startswith("{"):
                 plain.append((line_no, text))
                 continue
+            # Cheap substring gate before json.loads (saves CPU + RAM)
+            if any(s in text for s in _SKIP_JSON_SUBSTR):
+                skipped += 1
+                continue
             try:
                 records.append((line_no, json.loads(text)))
             except json.JSONDecodeError:
                 plain.append((line_no, text))
-    return records, plain
+    return records, plain, skipped
+
+
+def _append_batches_csv(
+    path: Path,
+    report_batches: list[dict],
+    *,
+    write_header: bool,
+) -> None:
+    """Append batch rows to CSV (create/header on first call)."""
+    fields = [
+        "received_at", "published_at", "lag_ms",
+        "batch_uuid", "host", "cluster",
+        "num_flows", "flow_record_count",
+        "size_bytes", "bytes_per_flow", "subject", "ack",
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+        for batch in report_batches:
+            publish = batch.get("publish") or {}
+            writer.writerow(
+                {
+                    "received_at": batch["received_at"],
+                    "published_at": publish.get("published_at"),
+                    "lag_ms": publish.get("lag_ms"),
+                    "batch_uuid": batch["batch_uuid"],
+                    "host": batch["host"],
+                    "cluster": batch["cluster"],
+                    "num_flows": batch["num_flows"],
+                    "flow_record_count": batch["flow_record_count"],
+                    "size_bytes": publish.get("size_bytes"),
+                    "bytes_per_flow": publish.get("bytes_per_flow"),
+                    "subject": publish.get("subject"),
+                    "ack": publish.get("ack"),
+                }
+            )
 
 
 _MSG_RECEIVED   = "Received FlowBatch"
@@ -1116,7 +1436,12 @@ def _categorize_nats_error(msg: str) -> str:
     return "Other"
 
 
-def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | None" = None) -> dict:
+def parse_nats_log(
+    path: "Path | list[Path]",
+    run_window: "tuple[str, str] | None" = None,
+    progress: "ProcessingProgress | None" = None,
+    progress_name: str = "nats",
+) -> dict:
     """
     Parse a NATS server log and extract stream states, errors, cluster events.
 
@@ -1179,11 +1504,14 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
     first_ts: str | None = None
     last_ts: str | None = None
 
-    paths = path if isinstance(path, list) else [path]
-    if not any(p and p.is_file() for p in paths):
+    paths = _existing_files(path)
+    if not paths:
         return {"available": False}
 
-    for line in _iter_log_lines(*paths):
+    for _fi, _fp in enumerate(paths, 1):
+        if progress is not None:
+            progress.start_file(progress_name, _fi, _fp.name)
+        for line in _iter_log_lines(_fp):
             line = line.strip()
             m = LINE.match(line)
             if not m:
@@ -1212,6 +1540,8 @@ def parse_nats_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
                 existing = streams.get(name, {})
                 if msgs >= existing.get("msgs", 0):
                     streams[name] = {"name": name, "msgs": msgs, "bytes": byt, "ts": ts}
+        if progress is not None:
+            progress.complete_file(progress_name, _fi, _fp.name)
 
     ipfix_stream = streams.get("IPFIX-COLLECTOR-1") or streams.get("IPFIX-COLLECTOR") or {}
     active_streams = sorted(
@@ -1481,6 +1811,8 @@ def _categorize_ndp_error(msg: str) -> str:
 def parse_data_processor_log(
     path: "Path | list[Path]",
     run_window: "tuple[str, str] | None" = None,
+    progress: "ProcessingProgress | None" = None,
+    progress_name: str = "ndp",
 ) -> dict:
     """
     Parse the ncm-network-log-data-processor structured JSON log.
@@ -1512,8 +1844,8 @@ def parse_data_processor_log(
             return False
         return True
 
-    paths = path if isinstance(path, list) else [path]
-    if not any(p and p.is_file() for p in paths):
+    paths = _existing_files(path)
+    if not paths:
         return {"available": False}
 
     pipeline_name: str | None = None
@@ -1555,7 +1887,10 @@ def parse_data_processor_log(
     termination_events: list[dict] = []   # {ts, code, agent_id, error_msg}
     msg_terminated_outside_window = 0     # stale events from earlier runs
 
-    for line in _iter_log_lines(*paths):
+    for _fi, _fp in enumerate(paths, 1):
+      if progress is not None:
+          progress.start_file(progress_name, _fi, _fp.name)
+      for line in _iter_log_lines(_fp):
             raw = line.strip()
             if not raw:
                 continue
@@ -1737,6 +2072,9 @@ def parse_data_processor_log(
             if "nx-network-log-pipeline" in msg and not pipeline_name:
                 pipeline_name = "nx-network-log-pipeline"
 
+      if progress is not None:
+          progress.complete_file(progress_name, _fi, _fp.name)
+
     # Compute termination event rate (events per hour)
     termination_rate_per_hour: float | None = None
     if len(termination_events) >= 2:
@@ -1866,7 +2204,12 @@ def _categorize_diis_error(msg: str) -> str:
     return "Other"
 
 
-def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | None" = None) -> dict:
+def parse_diis_log(
+    path: "Path | list[Path]",
+    run_window: "tuple[str, str] | None" = None,
+    progress: "ProcessingProgress | None" = None,
+    progress_name: str = "diis",
+) -> dict:
     """
     Parse the DIIS log (mixed glog + zap/logrus format).
     Extracts ClickHouse config, insert events, gRPC server info, errors,
@@ -1906,8 +2249,8 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
             return False
         return True
 
-    paths = path if isinstance(path, list) else [path]
-    if not any(p and p.is_file() for p in paths):
+    paths = _existing_files(path)
+    if not paths:
         return {"available": False}
 
     errors: list[str] = []
@@ -1946,7 +2289,10 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
     # Rate limiter config
     rate_limits: dict[str, dict] = {}
 
-    for line in _iter_log_lines(*paths):
+    for _fi, _fp in enumerate(paths, 1):
+      if progress is not None:
+          progress.start_file(progress_name, _fi, _fp.name)
+      for line in _iter_log_lines(_fp):
             raw = ANSI.sub("", line.strip())
             if not raw:
                 continue
@@ -2075,6 +2421,9 @@ def parse_diis_log(path: "Path | list[Path]", run_window: "tuple[str, str] | Non
                     m3 = _re.search(r':(\d+)', msg)
                     if m3:
                         grpc_port = m3.group(1)
+
+      if progress is not None:
+          progress.complete_file(progress_name, _fi, _fp.name)
 
     # Compute max CH connections from series
     ch_max_open = max((p["v"] for p in ch_open_series), default=0)
@@ -2915,6 +3264,122 @@ def build_pipeline_report(
             ingestion_failures, ingestion_failure_flows,
         ),
     }
+# ─── Per-file receiver worker (separate OS process) ───────────────────────────
+
+def _analyze_one_receiver_file_job(payload: dict) -> dict:
+    """Analyze one receiver log file in a child process.
+
+    Peak parse-tree RSS lives only in this process and is reclaimed when it
+    exits. Batches are spilled to a per-file CSV part when requested.
+    """
+    idx = int(payload["idx"])
+    total = int(payload.get("total") or idx)
+    path = Path(payload["path"])
+    since_iso = payload.get("since_iso")
+    until_iso = payload.get("until_iso")
+    part_csv = payload.get("part_csv")
+
+    since = parse_time_arg(since_iso) if since_iso else None
+    until = parse_time_arg(until_iso) if until_iso else None
+
+    log.info("%d/%d receiver processing started (%s) [pid=%s]", idx, total, path.name, os.getpid())
+    for h in logging.root.handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
+
+    recs, plains, skipped = load_json_lines(path)
+    before = len(recs)
+
+    def _in_window(rec: dict) -> bool:
+        if not since and not until:
+            return True
+        ts_str = rec.get("timestamp")
+        if not ts_str:
+            return True
+        try:
+            ts = parse_ts(ts_str)
+        except ValueError:
+            return True
+        if since and ts < since:
+            return False
+        if until and ts > until:
+            return False
+        return True
+
+    if since or until:
+        recs = [(ln, rec) for ln, rec in recs if _in_window(rec)]
+
+    file_batches, file_startup = pair_batches(recs)
+    file_errors = error_log_entries(recs)
+    levels = Counter(rec.get("level", "").lower() for _, rec in recs)
+    messages = Counter(rec.get("msg", "") for _, rec in recs)
+    first_ts = next((rec.get("timestamp") for _, rec in recs if rec.get("timestamp")), None)
+    last_ts = None
+    for _, rec in reversed(recs):
+        if rec.get("timestamp"):
+            last_ts = rec["timestamp"]
+            break
+    kept = len(recs)
+    del recs  # free parse tree before returning / exiting process
+
+    if part_csv and file_batches:
+        _append_batches_csv(Path(part_csv), file_batches, write_header=True)
+
+    log.info(
+        "%d/%d receiver processing completed (%s) batches=%d kept=%d skipped_debug=%d [pid=%s]",
+        idx, total, path.name, len(file_batches), kept, skipped, os.getpid(),
+    )
+    for h in logging.root.handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
+
+    return {
+        "idx": idx,
+        "batches": file_batches,
+        "startup": file_startup,
+        "errors": file_errors,
+        "plain": plains[:20],
+        "levels": dict(levels),
+        "messages": dict(messages),
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "kept_records": kept,
+        "window_dropped": max(0, before - kept),
+        "skipped_debug": skipped,
+        "file": path.name,
+        "part_csv": part_csv,
+        "worker_pid": os.getpid(),
+    }
+
+
+def _merge_batch_csv_parts(final_path: Path, part_paths: list[Path]) -> None:
+    """Concatenate per-process CSV parts into one batches CSV (single header)."""
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    header_written = False
+    with final_path.open("w", newline="", encoding="utf-8") as out_fh:
+        for pp in part_paths:
+            if not pp or not Path(pp).is_file():
+                continue
+            with Path(pp).open(encoding="utf-8", errors="replace") as in_fh:
+                first = True
+                for line in in_fh:
+                    if first:
+                        first = False
+                        if not header_written:
+                            out_fh.write(line)
+                            header_written = True
+                        continue
+                    out_fh.write(line)
+            try:
+                Path(pp).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 # ─── Build the full report ────────────────────────────────────────────────────
 
 def build(receiver_path: Path, processor_path: Path | None,
@@ -2923,39 +3388,268 @@ def build(receiver_path: Path, processor_path: Path | None,
           data_processor_log: "Path | list[Path] | None" = None,
           diis_log: "Path | list[Path] | None" = None,
           since: "datetime | None" = None,
-          until: "datetime | None" = None) -> dict:
-    records, plain = load_json_lines(receiver_path)
+          until: "datetime | None" = None,
+          batches_csv_path: "Path | None" = None) -> "tuple[dict, list[dict]]":
+    """Build the analysis report.
 
-    # ── Time window filter ──────────────────────────────────────────────────
-    if since or until:
-        before_count = len(records)
+    Returns ``(report, batches)``. When *batches_csv_path* is set, batch rows are
+    spilled to that CSV as each receiver file finishes (no second full pass).
+    """
+    # Prefer per-replica receiver files (progress N/M) when fetch saved them;
+    # otherwise fall back to the single receiver_path (legacy / --no-fetch-fresh).
+    _replica_meta = [
+        Path(p) for p in ((fetch_meta or {}).get("replica_files") or [])
+        if Path(p).is_file()
+    ]
+    receiver_files = _replica_meta if _replica_meta else _existing_files(receiver_path)
+    if not receiver_files and receiver_path.is_file():
+        receiver_files = [receiver_path]
 
-        def _in_window(rec: dict) -> bool:
-            ts_str = rec.get("timestamp")
-            if not ts_str:
-                return True  # keep records with no timestamp (startup events etc.)
-            try:
-                ts = parse_ts(ts_str)
-            except ValueError:
-                return True
-            if since and ts < since:
-                return False
-            if until and ts > until:
-                return False
-            return True
+    nats_files = _existing_files(nats_log)
+    ndp_files = _existing_files(data_processor_log)
+    diis_files = _existing_files(diis_log)
 
-        records = [(ln, rec) for ln, rec in records if _in_window(rec)]
+    progress = ProcessingProgress()
+    progress.register("receiver", len(receiver_files))
+    progress.register("nats", len(nats_files))
+    progress.register("ndp", len(ndp_files))
+    progress.register("diis", len(diis_files))
+    _recv_workers = _receiver_worker_count(len(receiver_files))
+    _avail = _mem_available_bytes()
+    log.info(
+        "Analysis plan (process-per-file receiver): %d file(s) max_procs=%d, "
+        "nats %d, ndp %d, diis %d%s",
+        len(receiver_files), _recv_workers,
+        len(nats_files), len(ndp_files), len(diis_files),
+        (
+            f", MemAvailable={_avail / (1024 ** 3):.1f} GiB"
+            if _avail is not None else ""
+        ),
+    )
+    ProcessingProgress._flush()
+
+    def _load_all_receiver() -> dict:
+        empty = {
+            "batches": [],
+            "startup": {"throughput_stats": [], "unknown_msgs": []},
+            "errors": [],
+            "plain": [],
+            "levels": Counter(),
+            "messages": Counter(),
+            "first_ts": None,
+            "last_ts": None,
+            "kept_records": 0,
+            "window_dropped": 0,
+            "skipped_debug": 0,
+        }
+        if not receiver_files:
+            return empty
+
+        workers = _recv_workers
+        since_iso = since.isoformat() if since else None
+        until_iso = until.isoformat() if until else None
+        part_dir = None
+        if batches_csv_path is not None:
+            part_dir = Path(batches_csv_path).parent / "_batch_parts"
+            part_dir.mkdir(parents=True, exist_ok=True)
+
+        payloads = []
+        for i, p in enumerate(receiver_files, 1):
+            part_csv = str(part_dir / f"batches.{i:04d}.csv") if part_dir else None
+            payloads.append({
+                "idx": i,
+                "total": len(receiver_files),
+                "path": str(p),
+                "since_iso": since_iso,
+                "until_iso": until_iso,
+                "part_csv": part_csv,
+            })
+
+        loaded: list[dict] = []
+        # Separate OS processes: each file's parse-tree RSS is freed when the
+        # child exits (threads would share one growing address space).
+        # Use fork on Linux so workers inherit the already-imported module
+        # (spawn re-imports __main__ and breaks when this file is the entry
+        # script). Callers must not hold other active threads during the pool.
+        ctx = mp.get_context("fork" if sys.platform != "win32" else "spawn")
         log.info(
-            "Time window [%s → %s]: kept %d / %d records",
-            since.isoformat() if since else "start",
-            until.isoformat() if until else "end",
-            len(records),
-            before_count,
+            "Receiver: ProcessPoolExecutor workers=%d (process-per-file, ctx=%s)",
+            workers,
+            ctx.get_start_method(),
+        )
+        ProcessingProgress._flush()
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            futs = {
+                pool.submit(_analyze_one_receiver_file_job, pl): pl["idx"]
+                for pl in payloads
+            }
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                try:
+                    part = fut.result()
+                except Exception as exc:
+                    log.error("Receiver file %d/%d failed: %s", idx, len(payloads), exc)
+                    raise
+                progress.complete_file("receiver", part["idx"], part.get("file") or "")
+                loaded.append(part)
+
+        loaded.sort(key=lambda d: d["idx"])
+
+        if batches_csv_path is not None:
+            parts = [
+                Path(p["part_csv"])
+                for p in loaded
+                if p.get("part_csv")
+            ]
+            _merge_batch_csv_parts(Path(batches_csv_path), parts)
+            if part_dir is not None:
+                try:
+                    part_dir.rmdir()
+                except OSError:
+                    pass
+
+        all_batches: list[dict] = []
+        all_errors: list[dict] = []
+        all_plain: list[tuple[int, str]] = []
+        levels: Counter = Counter()
+        messages: Counter = Counter()
+        startup: dict = {
+            "throughput_stats": [],
+            "events": [],
+            "orphan_publishes": 0,
+            "unpaired_receives": 0,
+        }
+        unk_counter: Counter = Counter()
+        first_ts = None
+        last_ts = None
+        kept = 0
+        dropped = 0
+        skipped = 0
+        for part in loaded:
+            all_batches.extend(part["batches"])
+            all_errors.extend(part["errors"])
+            all_plain.extend(part["plain"])
+            levels.update(part.get("levels") or {})
+            messages.update(part.get("messages") or {})
+            kept += part["kept_records"]
+            dropped += part["window_dropped"]
+            skipped += part["skipped_debug"]
+            st = part["startup"] or {}
+            startup["throughput_stats"].extend(st.get("throughput_stats") or [])
+            ev = st.get("events") or []
+            if isinstance(ev, list) and len(startup["events"]) < 40:
+                startup["events"].extend(ev[: max(0, 40 - len(startup["events"]))])
+            startup["orphan_publishes"] = int(startup["orphan_publishes"]) + int(
+                st.get("orphan_publishes") or 0
+            )
+            startup["unpaired_receives"] = int(startup["unpaired_receives"]) + int(
+                st.get("unpaired_receives") or 0
+            )
+            unk = st.get("unknown_msgs") or []
+            if isinstance(unk, list):
+                for item in unk:
+                    if isinstance(item, dict) and item.get("msg"):
+                        unk_counter[item["msg"]] += int(item.get("count") or 0)
+            for key, val in st.items():
+                if key in (
+                    "throughput_stats", "unknown_msgs", "events",
+                    "orphan_publishes", "unpaired_receives",
+                ):
+                    continue
+                if key not in startup:
+                    startup[key] = val
+            if part["first_ts"] and (first_ts is None or part["first_ts"] < first_ts):
+                first_ts = part["first_ts"]
+            if part["last_ts"] and (last_ts is None or part["last_ts"] > last_ts):
+                last_ts = part["last_ts"]
+
+        startup["unknown_msgs"] = [
+            {"msg": msg, "count": cnt} for msg, cnt in unk_counter.most_common()
+        ]
+
+        log.info(
+            "Receiver parse: kept %d record(s), window-dropped %d, "
+            "skipped_debug %d (raw files on disk), batches %d "
+            "(merged from %d processes)",
+            kept, dropped, skipped, len(all_batches), len(loaded),
+        )
+        if since or until:
+            log.info(
+                "Time window [%s → %s] applied per file during load",
+                since.isoformat() if since else "start",
+                until.isoformat() if until else "end",
+            )
+        return {
+            "batches": all_batches,
+            "startup": startup,
+            "errors": all_errors,
+            "plain": all_plain[:_PLAIN_SAMPLE_CAP],
+            "levels": levels,
+            "messages": messages,
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "kept_records": kept,
+            "window_dropped": dropped,
+            "skipped_debug": skipped,
+        }
+
+    # When the user supplied --since/--until, extras can start immediately in
+    # parallel with receiver. Otherwise extras wait for receiver coverage.
+    _early_window: "tuple[str, str] | None" = None
+    if since or until:
+        _early_window = (
+            since.isoformat() if since else "",
+            until.isoformat() if until else ((fetch_meta or {}).get("analysed_at") or ""),
         )
 
-    batches, startup = pair_batches(records)
-    levels = Counter(record.get("level", "").lower() for _, record in records)
-    messages = Counter(record.get("msg", "") for _, record in records)
+    _nats_r = None
+    _dp_r = None
+    _diis_r = None
+    _extra_futs: dict[str, object] = {}
+
+    # Receiver ProcessPool on main thread first (fork-safe: no other threads).
+    # Then parse nats/ndp/diis in parallel threads.
+    recv_agg = _load_all_receiver()
+
+    _run_window = _early_window
+    if _run_window is None and (nats_files or ndp_files or diis_files):
+        _recv_start = recv_agg.get("first_ts") or ""
+        _recv_end = recv_agg.get("last_ts") or ""
+        _win_start = _recv_start or ""
+        _win_end = _recv_end or ((fetch_meta or {}).get("analysed_at") or "")
+        _run_window = (_win_start, _win_end) if _win_start else None
+
+    _extra_n = sum(1 for x in (nats_files, ndp_files, diis_files) if x)
+    if _extra_n:
+        log.info("Parallel parse: nats/ndp/diis after receiver (process-per-file done)")
+        ProcessingProgress._flush()
+        with ThreadPoolExecutor(
+            max_workers=_extra_n, thread_name_prefix="anlz-x"
+        ) as pool:
+            if nats_files:
+                _extra_futs["nats"] = pool.submit(
+                    parse_nats_log, nats_files, _run_window, progress, "nats",
+                )
+            if ndp_files:
+                _extra_futs["ndp"] = pool.submit(
+                    parse_data_processor_log, ndp_files, _run_window, progress, "ndp",
+                )
+            if diis_files:
+                _extra_futs["diis"] = pool.submit(
+                    parse_diis_log, diis_files, _run_window, progress, "diis",
+                )
+            if "nats" in _extra_futs:
+                _nats_r = _extra_futs["nats"].result()  # type: ignore[attr-defined]
+            if "ndp" in _extra_futs:
+                _dp_r = _extra_futs["ndp"].result()  # type: ignore[attr-defined]
+            if "diis" in _extra_futs:
+                _diis_r = _extra_futs["diis"].result()  # type: ignore[attr-defined]
+
+    batches: list[dict] = recv_agg["batches"]
+    startup: dict = recv_agg["startup"]
+    levels: Counter = recv_agg["levels"]
+    messages: Counter = recv_agg["messages"]
+    plain = recv_agg["plain"]
     published = [batch for batch in batches if batch["publish"]]
     flows = [batch["num_flows"] for batch in batches if batch["num_flows"] is not None]
     sizes = [batch["publish"]["size_bytes"] for batch in published
@@ -2973,7 +3667,7 @@ def build(receiver_path: Path, processor_path: Path | None,
         for batch in batches
         if batch["num_flows"] != batch["flow_record_count"]
     ]
-    stats = startup.pop("throughput_stats")
+    stats = startup.pop("throughput_stats", []) or []
     stats_check = None
     if stats and batches:
         last = stats[-1]
@@ -2992,9 +3686,14 @@ def build(receiver_path: Path, processor_path: Path | None,
         }
     first_received = batches[0]["received_at"] if batches else None
     quiet_seconds = None
-    if records and first_received:
-        start = next(record.get("timestamp") for _, record in records if record.get("timestamp"))
-        quiet_seconds = round((parse_ts(first_received) - parse_ts(start)).total_seconds(), 3)
+    if recv_agg.get("first_ts") and first_received:
+        try:
+            quiet_seconds = round(
+                (parse_ts(first_received) - parse_ts(recv_agg["first_ts"])).total_seconds(),
+                3,
+            )
+        except Exception:
+            quiet_seconds = None
 
     # Helper to format log path(s) for source section
     # Handles both single Path and list[Path] arguments
@@ -3005,18 +3704,22 @@ def build(receiver_path: Path, processor_path: Path | None,
             paths = [str(p) for p in log_arg if p and p.exists()]
             return paths if paths else None  # Return None if list is empty
         return str(log_arg) if log_arg.exists() else None
-    
+
     result = {
         "fetch": fetch_meta or {},
         "source": {
-            "receiver_log": str(receiver_path),
+            "receiver_log": (
+                [str(p) for p in receiver_files] if len(receiver_files) > 1
+                else (str(receiver_files[0]) if receiver_files else str(receiver_path))
+            ),
             "processor_log": _format_log_paths(data_processor_log) or _format_log_paths(processor_path),
-            "json_lines": len(records),
+            "json_lines": recv_agg["kept_records"],
+            "skipped_debug_lines": recv_agg["skipped_debug"],
             "plain_lines": [{"line": line_no, "text": text} for line_no, text in plain],
             "levels": dict(levels),
             "messages": messages.most_common(),
-            "log_start": records[0][1].get("timestamp") if records else None,
-            "log_end": records[-1][1].get("timestamp") if records else None,
+            "log_start": recv_agg.get("first_ts"),
+            "log_end": recv_agg.get("last_ts"),
             "analysis_since": since.isoformat() if since else None,
             # When the user asks for "last Nh" with open end, pin until to analyse time
             # so the UI can show an exact window (never a literal "now"/"nownow").
@@ -3066,7 +3769,7 @@ def build(receiver_path: Path, processor_path: Path | None,
         "per_host": per_group_stats(batches, "host"),
         "flows_histogram": flows_histogram(batches),
         "rate_analysis": rate_analysis(batches),
-        "error_log_entries": error_log_entries(records),
+        "error_log_entries": recv_agg["errors"],
         "receive_gaps_outside_100_to_130_seconds": gaps(batches, 100, 130),
         "volume_regime": {"jump": regime, "windows": split_regimes(batches, jump_hour)},
         "throughput_stats_check": stats_check,
@@ -3083,27 +3786,8 @@ def build(receiver_path: Path, processor_path: Path | None,
         },
     }
 
-    # Build pipeline report post-hoc (needs full result dict for receiver totals)
-    def _has_files(arg: "Path | list[Path] | None") -> bool:
-        if arg is None:
-            return False
-        paths_to_check = arg if isinstance(arg, list) else [arg]
-        return any(p and p.is_file() for p in paths_to_check)
-
-    has_extra = any(_has_files(x) for x in [nats_log, data_processor_log, diis_log])
-    if has_extra:
-        # Prefer the user-requested analyse window (--since/--until / Last Nh).
-        # Fall back to receiver log coverage only when no explicit window was set.
-        _user_since = result["source"].get("analysis_since") or ""
-        _user_until = result["source"].get("analysis_until") or ""
-        _recv_start = result["source"].get("log_start") or ""
-        _recv_end   = result["source"].get("log_end") or ""
-        _win_start = _user_since or _recv_start
-        _win_end = _user_until or _recv_end
-        _run_window = (_win_start, _win_end) if _win_start else None
-        
-        _nats_r = parse_nats_log(nats_log, run_window=_run_window) if _has_files(nats_log) else None
-        # Merge best-effort live consumer lag (queried in main via nats-box).
+    # Pipeline extras were parsed in parallel above (when files exist).
+    if _nats_r is not None or _dp_r is not None or _diis_r is not None:
         _cinfo = (fetch_meta or {}).get("nats_consumer_info") or {}
         if _nats_r is not None and _cinfo:
             for _k in ("consumer_num_pending", "consumer_num_ack_pending", "consumer_info_source"):
@@ -3111,17 +3795,12 @@ def build(receiver_path: Path, processor_path: Path | None,
                     _nats_r[_k] = _cinfo.get(_k)
             if _cinfo.get("error"):
                 _nats_r["consumer_info_error"] = _cinfo.get("error")
-        _dp_r   = parse_data_processor_log(data_processor_log, run_window=_run_window) \
-                  if _has_files(data_processor_log) else None
-        _diis_r = parse_diis_log(diis_log, run_window=_run_window) if _has_files(diis_log) else None
         result["pipeline"] = build_pipeline_report(result, _nats_r, _dp_r, _diis_r)
-        
-        # Store stage-specific parsing results for template error boxes
         result["_nats_parse"] = _nats_r or {}
         result["_dp_parse"] = _dp_r or {}
         result["_diis_parse"] = _diis_r or {}
 
-    return result
+    return result, batches
 
 
 
@@ -3660,23 +4339,33 @@ def main() -> None:
         primary_keyword = all_keywords[0] if all_keywords else LOG_RECEIVER_KEYWORD
         extra_keywords  = all_keywords[1:]
 
-        log.info("Discovering receiver log path inside pod (keyword: %s) …", primary_keyword)
+        log.info(
+            "Discovering receiver log path(s) inside pod (keyword: %s, include rotated/.gz) …",
+            primary_keyword,
+        )
         remote_paths = discover_all_log_paths(
             kc, FLUENTD_NAMESPACE, FLUENTD_POD,
             FLUENTD_LOG_BASE, primary_keyword, LOG_RECEIVER_FILENAME,
+            since=_since, until=_until, include_rotated=True,
         )
         if not remote_paths:
             log.error(
-                "No log files found for primary keyword '%s' under '%s' in pod %s.",
+                "No log files found for primary keyword '%s' under '%s' in pod %s "
+                "(active + rotated/gz) for the selected time window.",
                 primary_keyword, FLUENTD_LOG_BASE, FLUENTD_POD,
             )
             sys.exit(1)
         fetch_meta["remote_log_paths"] = remote_paths
         fetch_meta["replica_count"] = len(remote_paths)
+        fetch_meta["rotated_or_gz_count"] = sum(
+            1 for p in remote_paths if _rotation_closed_ts(Path(p).name)
+        )
 
         log.info(
-            "Fetching primary receiver log from %d replica(s) …",
+            "Fetching primary receiver log from %d file(s) "
+            "(%d rotated/gz, rest active replicas) …",
             len(remote_paths),
+            fetch_meta["rotated_or_gz_count"],
         )
         # Save each receiver replica as its own file for inspection
         receiver_replica_paths, _recv_bytes = fetch_replica_logs(
@@ -3697,26 +4386,34 @@ def main() -> None:
         fetch_meta["log_size_bytes"] = _recv_bytes
         fetch_meta["replica_files"] = [str(p) for p in receiver_replica_paths]
         fetch_meta["excluded_replicas"] = _excluded_replicas
-        # Also create the merged file.log that the analyser reads from
-        log.info("Merging %d receiver replica(s) → %s …", len(receiver_replica_paths), receiver_path)
-        import tempfile as _tmpmod
-        receiver_path.parent.mkdir(parents=True, exist_ok=True)
-        with receiver_path.open("wb") as _rfh:
-            for _rp in receiver_replica_paths:
-                _chunk = _rp.read_bytes()
-                if _chunk and not _chunk.endswith(b"\n"):
-                    _chunk += b"\n"
-                _rfh.write(_chunk)
+        # Analyse per-replica files directly — no merged file.log (avoids
+        # doubling disk I/O and a second full read for CSV).
+        if receiver_replica_paths:
+            # Keep --receiver pointing at the first replica for legacy callers /
+            # existence checks; build() prefers fetch_meta["replica_files"].
+            receiver_path = receiver_replica_paths[0]
+            log.info(
+                "Skipping merged file.log — will analyse %d receiver file(s) directly",
+                len(receiver_replica_paths),
+            )
+        elif not receiver_path.exists():
+            log.error("No receiver replica files fetched and %s missing", receiver_path)
+            sys.exit(1)
 
         # Fetch additional pod logs (best-effort; non-fatal if not found)
         args.out_dir.mkdir(parents=True, exist_ok=True)
         fetched_extra: list[dict] = []
         for kw in extra_keywords:
             try:
-                log.info("Discovering log path(s) for extra pod keyword '%s' …", kw)
+                log.info(
+                    "Discovering log path(s) for extra pod keyword '%s' "
+                    "(include rotated/.gz) …",
+                    kw,
+                )
                 extra_paths = discover_all_log_paths(
                     kc, FLUENTD_NAMESPACE, FLUENTD_POD,
                     FLUENTD_LOG_BASE, kw, LOG_RECEIVER_FILENAME,
+                    since=_since, until=_until, include_rotated=True,
                 )
                 if not extra_paths:
                     log.warning("No log files found for keyword '%s' — skipping", kw)
@@ -3834,14 +4531,21 @@ def main() -> None:
             _since.isoformat() if _since else "start of log",
             _until.isoformat() if _until else "end of log",
         )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    json_path  = args.out_dir / "network_receiver_analysis.json"
+    hourly_path= args.out_dir / "network_receiver_hourly.csv"
+    batch_path = args.out_dir / "network_receiver_batches.csv"
+    md_path    = args.out_dir / "network_receiver_analysis.md"
+
     log.info("Analysing …")
-    report = build(
+    report, batches = build(
         receiver_path, processor_path, fetch_meta,
         nats_log=_nats_paths or None,
         data_processor_log=_dp_paths or None,
         diis_log=_diis_paths or None,
         since=_since,
         until=_until,
+        batches_csv_path=batch_path,
     )
 
     # Pipeline report is now built inside build() — just log the root cause if present
@@ -3849,35 +4553,12 @@ def main() -> None:
     if pipeline_report.get("root_cause"):
         log.info("Pipeline root cause: %s", pipeline_report["root_cause"])
 
-
-    # Re-load batches for the CSV (build() doesn't expose the full list)
-    records, _plain = load_json_lines(receiver_path)
-    if _since or _until:
-        def _in_win(rec: dict) -> bool:
-            ts_str = rec.get("timestamp")
-            if not ts_str:
-                return True
-            try:
-                ts = parse_ts(ts_str)
-            except ValueError:
-                return True
-            if _since and ts < _since:
-                return False
-            if _until and ts > _until:
-                return False
-            return True
-        records = [(ln, rec) for ln, rec in records if _in_win(rec)]
-    batches, _startup = pair_batches(records)
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    json_path  = args.out_dir / "network_receiver_analysis.json"
-    hourly_path= args.out_dir / "network_receiver_hourly.csv"
-    batch_path = args.out_dir / "network_receiver_batches.csv"
-    md_path    = args.out_dir / "network_receiver_analysis.md"
-
     json_path.write_text(json.dumps(report, indent=2) + "\n")
     write_hourly_csv(hourly_path, report["hourly"])
-    write_batches(batch_path, batches)
+    # Batches CSV already spilled incrementally during receiver parse; rewrite
+    # only if nothing was written (e.g. zero batches).
+    if not batch_path.is_file() or batch_path.stat().st_size == 0:
+        write_batches(batch_path, batches)
     write_markdown(md_path, report)
 
     totals = report["totals"]

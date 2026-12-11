@@ -754,7 +754,7 @@
           <h2 class="section-title">Parallel mode</h2>
           <div class="grid">
             <div>
-              <label for="parallel-mode"><span class="var-name">PARALLEL_MODE</span></label>
+              <label for="parallel-mode"><span class="var-name">PARALLEL_MODE</span> (primary)</label>
               <select id="parallel-mode">
                 <option value="sequential">sequential</option>
                 <option value="same_vm">same_vm</option>
@@ -769,6 +769,17 @@
                 <option value="port_scan_burst">port_scan_burst (Security/IDS Test)</option>
                 <option value="nn">nn (All to all IPs & ports)</option>
               </select>
+              <div style="margin-top: 0.75rem;">
+                <label style="font-weight:600;">Also run concurrently</label>
+                <div id="parallel-modes-extra" class="help" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:0.35rem; margin-top:0.4rem;">
+                  <!-- filled by JS from MODES -->
+                </div>
+                <div class="help" style="margin-top:0.35rem;">
+                  Select extra modes to launch as <strong>parallel child jobs</strong> (same VMs/ports).
+                  Aggregate rate is <em>not</em> N× one mode — children contend for SSH/guest capacity.
+                  Job page shows one parent with per-mode cards.
+                </div>
+              </div>
               <div style="margin-top: 0.5rem;">
                 <a href="#" id="mode-info-link" style="color: var(--primary-blue); text-decoration: none; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 0.3rem;">
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="opacity: 0.7;">
@@ -1778,6 +1789,26 @@
     let activeRunId = "";
     let pollTimer = null;
     let currentMode = parallelModeEl.value;
+
+    function renderExtraModeChecks() {
+      const wrap = document.getElementById("parallel-modes-extra");
+      if (!wrap) return;
+      const primary = parallelModeEl.value;
+      wrap.innerHTML = Object.keys(MODES).map(function (name) {
+        if (name === primary) return "";
+        return "<label style='display:flex;align-items:center;gap:0.35rem;font-size:0.85rem;'>" +
+          "<input type='checkbox' class='parallel-mode-extra' value='" + name + "' />" +
+          "<span>" + name + "</span></label>";
+      }).join("");
+    }
+
+    function selectedParallelModes() {
+      const modes = [parallelModeEl.value];
+      document.querySelectorAll(".parallel-mode-extra:checked").forEach(function (box) {
+        if (box.value && modes.indexOf(box.value) < 0) modes.push(box.value);
+      });
+      return modes;
+    }
 
     function saveModeState() {
       modeState[currentMode] = {
@@ -2897,6 +2928,7 @@
         duration: Number(document.getElementById("flow-duration").value),
         status: document.getElementById("status").value,
         parallel_mode: currentMode,
+        parallel_modes: selectedParallelModes(),
         parallel: state.parallel,
         host_ip: document.getElementById("host-ip").value,
         cvm_user: document.getElementById("cvm-user").value,
@@ -3056,8 +3088,10 @@
     parallelModeEl.addEventListener("change", function () {
       saveModeState();
       currentMode = parallelModeEl.value;
+      renderExtraModeChecks();
       refreshForm();
     });
+    renderExtraModeChecks();
 
 
     document.getElementById("vm-select-all").addEventListener("change", function () {
